@@ -108,7 +108,9 @@ there.
 
 1. **Image.** CI (`.github/workflows/ci.yml`) typechecks and tests every
    push, and on `master` publishes `ghcr.io/standalonebd/sms-worker:latest`
-   (and `:<sha>`). Or build on the VPS: `docker compose build`.
+   (and `:<sha>`). A GitHub release tagged `v1.2.3` publishes `:1.2.3` and
+   `:1.2`; pin one in `compose.yaml` to stay on it, and set an earlier one to
+   roll back. Or build on the VPS: `docker compose build`.
 2. **Network.** The app joins Caddy's existing `tunnel` network
    (`compose.yaml`), with no published port; Caddy reaches it as
    `sms-worker:3000`.
