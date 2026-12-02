@@ -16,8 +16,9 @@ service's name; it no longer runs on Cloudflare Workers.)
   registration; only its hash is stored. Identifies and authenticates an App.
   Rotation and deactivation take effect on the App's next request.
 - **Provider** — An external SMS gateway the worker can dispatch through.
-  Currently `bulksmsbd` and `mimsms`. Disabling a Provider globally is a kill
-  switch: no App dispatches through it, whatever its own Priority says.
+  Currently `bulksmsbd`, `mimsms` and `whiteinfobd`. Disabling a Provider
+  globally is a kill switch: no App dispatches through it, whatever its own
+  Priority says.
 - **Priority** — Per-App ordering of enabled Providers. Dispatch tries
   Providers in priority order.
 - **Masking Profile** — A per-App override of a Provider's credentials and
@@ -74,6 +75,10 @@ service's name; it no longer runs on Cloudflare Workers.)
 - **Recipient** — A phone number as supplied by the App. Validated with
   `^\+?[0-9]{11,14}$`; never normalized centrally — each Provider adapts the
   number to its own wire format (MimSms requires `880...`).
+- **Uniform / dynamic send** — A Send or Job whose recipients all get the
+  same body is uniform (one-to-many request); otherwise it is dynamic. A
+  Provider without a many-to-many endpoint (WhiteInfoBD) spends a request per
+  distinct body on a dynamic send (ADR 0008).
 
 ## Statuses
 

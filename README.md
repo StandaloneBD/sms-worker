@@ -2,7 +2,7 @@
 
 Standalone SMS gateway: one Bun server in a container on our VPS. Any
 backend ("App") registers once, gets an API key, and sends SMS through a
-provider-failover pipeline (BulkSMSBD → MiMSMS by default) with
+provider-failover pipeline (BulkSMSBD, MiMSMS, WhiteInfoBD, in per-app order) with
 per-recipient history, bulk Jobs with retries for provider outages,
 `%TOKEN%` templating, per-app provider priorities, per-app masking profiles
 (custom sender identity / credentials), idempotency keys, and per-app rate
@@ -97,10 +97,12 @@ page's visitors, so set `CORS_ORIGINS` only for origins that truly need it.
 
 Provider credentials are not environment variables — after first login, open
 Admin → Providers and enter each provider's API key and sender identity
-(sender id for BulkSMSBD; username + sender name for MiMSMS). They're stored
-AES-GCM-encrypted (`ENCRYPTION_KEY`) and changes apply to the next send.
-Disabling a provider there is a kill switch: no app dispatches through it,
-whatever its own provider plan says.
+(sender id for BulkSMSBD and WhiteInfoBD; username + sender name for
+MiMSMS). They're stored AES-GCM-encrypted (`ENCRYPTION_KEY`) and changes
+apply to the next send. Disabling a provider there is a kill switch: no app
+dispatches through it, whatever its own provider plan says. A provider added
+in a new release (WhiteInfoBD) starts disabled until it is saved enabled
+there.
 
 ## Deploy on the VPS
 
@@ -259,6 +261,9 @@ without it; `/sms/send` can proceed without idempotency.
   CONTEXT.md "Dispatch" and ADR 0005.
 - Phone numbers: `^\+?[0-9]{11,14}$`, stored as given; MiMSMS 880-prefixing
   happens inside its adapter only.
+- WhiteInfoBD has no many-to-many endpoint, so a templated (dynamic) send
+  through it costs one request per distinct body, 4 at a time. Put it after
+  a provider with a dynamic endpoint if you send templated bulk (ADR 0008).
 - Chunk size (250) and chunk concurrency (5) bound how hard one Job hits the
   providers — see `src/shared/constants.ts` before raising.
 - Every admin or API change (key rotation, activate/deactivate, quota,

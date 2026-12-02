@@ -1,7 +1,7 @@
 # sms-worker
 
 Bun server (one container on our VPS, behind Caddy) that sends SMS for registered apps through
-BulkSMSBD and MiMSMS, with an admin UI. README.md covers setup, deployment and the HTTP API.
+BulkSMSBD, MiMSMS and WhiteInfoBD, with an admin UI. README.md covers setup, deployment and the HTTP API.
 CONTEXT.md is the glossary: use its terms in code, API fields and UI labels. docs/adr/ records
 design decisions; read the relevant ADR before changing auth, caller-IP handling, provider
 credentials, send rounds or the Chunk runner (ADR 0007 is the current architecture).
