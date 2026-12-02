@@ -70,12 +70,14 @@ describe("query plans stay bounded", () => {
       logger: { logQuery: (sql, params) => statements.push({ sql, params }) },
     });
     await run(recording);
-    return statements.map(({ sql, params }) =>
-      sqlite
-        .query<{ detail: string }, any[]>(`EXPLAIN QUERY PLAN ${sql}`)
-        .all(...(params as any[]))
-        .map((r) => r.detail),
-    );
+    return statements.map(({ sql, params }) => {
+      const stmt = sqlite.prepare<{ detail: string }, any[]>(`EXPLAIN QUERY PLAN ${sql}`);
+      try {
+        return stmt.all(...(params as any[])).map((r) => r.detail);
+      } finally {
+        stmt.finalize();
+      }
+    });
   }
 
   /** A full pass over a history table (bar the partial index of unfinished

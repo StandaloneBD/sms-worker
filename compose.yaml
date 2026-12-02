@@ -2,7 +2,7 @@
 # single writer (docs/adr/0007). Secrets come from .env (see .env.example).
 services:
   sms-worker:
-    image: ghcr.io/shihabmridha/sms-worker:latest
+    image: ghcr.io/standalonebd/sms-worker:latest
     build: .
     restart: unless-stopped
     env_file: .env

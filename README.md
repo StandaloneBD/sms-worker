@@ -105,7 +105,7 @@ whatever its own provider plan says.
 ## Deploy on the VPS
 
 1. **Image.** CI (`.github/workflows/ci.yml`) typechecks and tests every
-   push, and on `master` publishes `ghcr.io/shihabmridha/sms-worker:latest`
+   push, and on `master` publishes `ghcr.io/standalonebd/sms-worker:latest`
    (and `:<sha>`). Or build on the VPS: `docker compose build`.
 2. **Network.** The app joins Caddy's existing `tunnel` network
    (`compose.yaml`), with no published port; Caddy reaches it as
