@@ -3,7 +3,7 @@
  * and retries with the same key gets the original response replayed instead
  * of a second send (or a second bulk Job).
  *
- *  - The first request with a key claims it in D1 (idempotency_keys), runs,
+ *  - The first request with a key claims it (idempotency_keys), runs,
  *    and stores a 2xx response; a non-2xx releases the claim so the client
  *    can retry.
  *  - A retry with the same key and the same request (method, path, raw body)
@@ -11,21 +11,21 @@
  *    the first request is still running.
  *  - The same key with a different request is a 422.
  *  - Keys are kept for IDEMPOTENCY_TTL_SECONDS. A claim whose request never
- *    finished (crashed isolate), or whose response couldn't be stored even
+ *    finished (crashed process), or whose response couldn't be stored even
  *    on a second try, can be taken over by a retry after
  *    IDEMPOTENCY_LOCK_SECONDS — at-least-once, as everywhere else.
  *
- * If D1 is unreachable the request proceeds without idempotency (logged):
- * ADR 0002, sending outranks record-keeping. Bulk Jobs opt out with
- * `failClosed`; the route gives the reason.
+ * If the claim can't be written the request proceeds without idempotency
+ * (logged): ADR 0002, sending outranks record-keeping. Bulk Jobs opt out
+ * with `failClosed`; the route gives the reason.
  */
 
+import { errorMessage, nowSeconds } from "../shared/log";
 import { createMiddleware } from "hono/factory";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
   claimIdempotencyKey,
   completeIdempotencyKey,
-  getDb,
   getIdempotencyKey,
   releaseIdempotencyKey,
 } from "../db";
@@ -33,10 +33,6 @@ import { IDEMPOTENCY_LOCK_SECONDS, IDEMPOTENCY_TTL_SECONDS, MAX_IDEMPOTENCY_KEY_
 import { sha256Hex } from "../shared/crypto";
 import type { AppEnv } from "../shared/types";
 import { fail } from "./validate";
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 export const idempotency = ({ failClosed = false } = {}) =>
   createMiddleware<AppEnv>(async (c, next) => {
@@ -51,8 +47,8 @@ export const idempotency = ({ failClosed = false } = {}) =>
 
     const appId = c.var.app.id;
     const requestHash = await sha256Hex(`${c.req.method} ${c.req.path}\n${await c.req.text()}`);
-    const db = getDb(c.env);
-    const now = Math.floor(Date.now() / 1000);
+    const db = c.env.db;
+    const now = nowSeconds();
 
     let claimed: boolean;
     try {

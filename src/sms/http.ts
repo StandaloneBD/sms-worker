@@ -10,10 +10,8 @@ const MAX_DETAIL_CHARS = 1000;
  * MAX_RESPONSE_BYTES.
  *
  * Redirects are never followed, so a provider can't forward the
- * credential-bearing POST to another host. Workers only supports
- * `redirect: "follow" | "manual"` (`"error"` throws a TypeError before any
- * request is made), so this uses "manual" and treats a 3xx as the provider
- * refusing the request.
+ * credential-bearing POST to another host: this uses `redirect: "manual"`
+ * and treats a 3xx as the provider refusing the request.
  *
  * Every thrown error carries `detail` — the start of the provider's error
  * body, the unparseable response, or the underlying network error — so the

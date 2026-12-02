@@ -1,157 +1,181 @@
 # sms-worker
 
-Standalone SMS gateway on Cloudflare Workers. Any backend ("App") registers
-once, gets an API key, and sends SMS through a provider-failover pipeline
-(BulkSMSBD → MiMSMS by default) with per-recipient history in D1, bulk jobs
-via Queues + R2 with retries for provider outages, `%TOKEN%` templating,
-per-app provider priorities, per-app masking profiles (custom sender
-identity / credentials), idempotency keys, and per-app rate limits and
-daily quotas.
+Standalone SMS gateway: one Bun server in a container on our VPS. Any
+backend ("App") registers once, gets an API key, and sends SMS through a
+provider-failover pipeline (BulkSMSBD → MiMSMS by default) with
+per-recipient history, bulk Jobs with retries for provider outages,
+`%TOKEN%` templating, per-app provider priorities, per-app masking profiles
+(custom sender identity / credentials), idempotency keys, and per-app rate
+limits and daily quotas. A valid API key is all an App needs; anything
+stricter (who may reach the service at all) is done at the network level:
+Cloudflare, Caddy, the VPS firewall.
+
+It runs on our own server because Bangladeshi SMS providers only accept
+calls from allowlisted IP addresses; the VPS gives every provider one fixed
+address to allowlist (ADR 0007). It used to be a Cloudflare Worker — see
+"Moving from Cloudflare Workers" below for the one-time cutover.
 
 Domain language: [CONTEXT.md](./CONTEXT.md). Key decisions:
 [docs/adr/](./docs/adr/).
 
 ## Architecture
 
-- **Hono** API (`/v1/*`, bearer `sk_...` keys) + server-rendered **admin UI**
-  (`/admin`, session cookie).
-- **D1** (drizzle-orm) — apps, providers, masking profiles, templates, jobs,
-  chunks, per-recipient message history (90-day retention), idempotency
-  keys, daily usage counters.
-- **Queues + R2** — a bulk job is split into 250-recipient chunks, written
-  to R2 as one NDJSON line per chunk; each queue message is
-  `{jobId, chunkIndex, round}` and the consumer reads only its chunk's line
-  (ranged GET). Recipients that fail for a transport or provider-side reason
-  are retried in later send rounds (60 s, 120 s, 240 s); each round's results
-  are checkpointed to R2 so a redelivery never sends them twice (ADR 0005).
-  Infrastructure errors retry with backoff, then dead-letter to `sms-worker-dlq`.
-- **Cron (every 15 min)** — re-enqueues stalled chunks (and fails them after
-  3 tries) so every job finishes, then purges a bounded slice of expired
-  history, jobs, idempotency keys and usage rows.
-- **KV** — cache for app auth + provider config, so sends survive a D1
-  outage (ADR 0002: sending outranks record-keeping).
+One process (`src/server.ts`), one SQLite file, exactly one instance:
 
-## Setup
+- **Hono** on `Bun.serve` — API (`/v1/*`, bearer `sk_...` keys) and the
+  server-rendered **admin UI** (`/admin`, session cookie). `public/` is
+  served as static routes.
+- **SQLite** (`bun:sqlite` + drizzle-orm, WAL) on the container's volume —
+  apps, providers, masking profiles, templates, jobs, chunks and their
+  payloads, per-recipient message history (90-day retention), idempotency
+  keys, daily usage counters. Migrations in `drizzle/` are applied at boot.
+- **Chunk runner** (`src/jobs/runner.ts`) — a bulk Job is split into
+  250-recipient Chunks stored with the Job; the runner leases due chunks
+  (5 at a time, the lease renewed while the round runs) and runs one Send
+  Round each. Recipients that fail for a
+  transport or provider-side reason are retried in later rounds (60 s,
+  120 s, 240 s); each round's results are checkpointed so a rerun never sends
+  them twice (ADR 0005). Errors retry with backoff; a chunk that keeps
+  failing is force-finished, even if its stored data can't be read, so
+  every Job ends.
+- **Maintenance** (every 15 min, in-process) — purges a bounded slice of
+  expired history, jobs, idempotency keys and usage rows.
+- Rate limits live in memory. Nothing is cached: auth and provider config
+  are read from SQLite on every request.
+- **Caddy** (already on the VPS) terminates TLS for `sms.shihabmridha.com`
+  behind Cloudflare and proxies to the app, passing the caller's address in
+  `X-Real-IP` (used for the admin login rate limit) and the scheme in
+  `X-Forwarded-Proto`. The app believes those headers only from peers on a
+  private network or loopback, so there is nothing to configure.
 
-### 1. Resources
-
-Created once per Cloudflare account; `wrangler.jsonc` already points at them.
-
-| Binding     | Resource                          | Name                              |
-| ----------- | --------------------------------- | --------------------------------- |
-| `DB`        | D1 database                       | `sms-worker`                      |
-| `CACHE`     | KV namespace                      | `sms-worker`                      |
-| `PAYLOADS`  | R2 bucket                         | `sms-worker`                      |
-| `SMS_QUEUE` | Queue (producer + consumer)       | `sms-worker-job`                  |
-| —           | Dead-letter queue (consumer)      | `sms-worker-dlq`                  |
+## Local development
 
 ```sh
-npx wrangler d1 create sms-worker            # put database_id into wrangler.jsonc
-npx wrangler kv namespace create sms-worker  # put id into wrangler.jsonc
-npx wrangler r2 bucket create sms-worker
-npx wrangler queues create sms-worker-job
-npx wrangler queues create sms-worker-dlq    # keep the "-dlq" suffix if renamed
-# Backstop for job objects whose cleanup failed (normally deleted on completion)
-npx wrangler r2 bucket lifecycle add sms-worker expire-jobs jobs/ --expire-days 7
+bun install
+cp .env.example .env     # FAKE_SMS=true: no provider calls
+bun run dev              # http://localhost:3000/admin, restarts on change
 ```
 
-The Worker is served only on the custom domain `sms.shihabmridha.com`
-(`workers_dev` and `preview_urls` are off), so the zone must be on the same
-account.
-
-### 2. Migrations
-
-Run before deploying any commit that adds a file under `drizzle/` — new code
-expects the new schema. The Git build token has no D1 access, so this is a
-manual step.
-
-```sh
-npm run db:migrate:remote    # production D1
-```
-
-### 3. Secrets
-
-Runtime secrets on the `sms-worker` Worker. Sign-in and provider calls fail
-while they're missing; `ENCRYPTION_KEY` and `SESSION_SECRET` must be at least
-16 characters (long random strings).
-
-| Secret                     | Purpose                                              |
-| -------------------------- | ---------------------------------------------------- |
-| `ENCRYPTION_KEY`           | Encrypts provider API keys stored in D1              |
-| `SESSION_SECRET`           | Signs admin session cookies                          |
-| `ADMIN_BOOTSTRAP_PASSWORD` | First admin sign-in (only while no admin exists)     |
-
-```sh
-npx wrangler secret put ENCRYPTION_KEY
-npx wrangler secret put SESSION_SECRET
-npx wrangler secret put ADMIN_BOOTSTRAP_PASSWORD
-npx wrangler secret list     # all three names should be listed
-```
-
-Or in the dashboard: Workers & Pages → sms-worker → Settings → Variables and
-Secrets → Add, type **Secret**, then click **Deploy** — nothing is saved until
-you do. Don't use the Build variables section: build variables are not
-available to the Worker at runtime. Secrets persist across deploys; changing
-`ENCRYPTION_KEY` makes stored provider keys unreadable, and changing
-`SESSION_SECRET` signs every admin out.
-
-### 4. Deploy
-
-Deploys run from GitHub through Workers Builds (Worker → Settings → Build):
-
-| Setting                       | Value                               |
-| ----------------------------- | ----------------------------------- |
-| Build command                 | `npm run typecheck && npm test`     |
-| Deploy command                | `npx wrangler deploy`               |
-| Root directory                | `/`                                 |
-| Non-production branch builds  | Off                                 |
-
-Pushing to `master` deploys. Dependencies are installed from the lockfile
-automatically. Branch builds stay off: their Previews would share the
-production D1, queues and bucket. To deploy by hand instead:
-`npm run deploy`.
-
-First admin login: username `admin` + the `ADMIN_BOOTSTRAP_PASSWORD` value
-(only works while no admin exists; change the password in Settings after).
+The database is created at `./data/sms.db` and migrated on start. First
+admin login: username `admin` + the `ADMIN_BOOTSTRAP_PASSWORD` value (only
+works while no admin exists; change the password in Settings after).
 Register an App in the UI — the API key is shown exactly once.
 
-### Local development
-
 ```sh
-npm install
-cp .dev.vars.example .dev.vars   # FAKE_SMS=true: no provider calls
-npm run db:migrate:local
-npm run dev                      # http://localhost:8787/admin
+bun run typecheck        # app (TypeScript 7)
+bun run typecheck:test   # tests
+bun test
 ```
+
+After editing `src/db/schema.ts`: `bun run db:generate` writes a migration
+into `drizzle/`; it is applied the next time the server starts (or with
+`bun run db:migrate`).
 
 The admin session cookie is `__Host-` prefixed (Secure only); Chrome and
 Firefox accept it on `http://localhost`, Safari may not.
 
-### 5. Provider credentials
+## Configuration
 
-Provider credentials are not worker secrets — after first login, open
+Environment variables (`.env` locally, `env_file` in compose):
+
+| Variable                   | Purpose                                                        |
+| -------------------------- | -------------------------------------------------------------- |
+| `ENCRYPTION_KEY`           | Encrypts stored provider API keys (≥ 16 chars)                 |
+| `SESSION_SECRET`           | Signs admin session cookies (≥ 16 chars)                       |
+| `ADMIN_BOOTSTRAP_PASSWORD` | First admin sign-in (only while no admin exists)               |
+| `CORS_ORIGINS`             | Browser origins allowed to call `/v1`, `*` for any, empty none |
+| `FAKE_SMS`                 | `true` dispatches through a fake provider (default `false`)    |
+| `DATABASE_PATH`            | SQLite file (default `./data/sms.db`; `/data/sms.db` in Docker) |
+| `PORT`                     | Listen port (default `3000`)                                   |
+
+The server refuses to start with a missing or short secret. Changing
+`ENCRYPTION_KEY` makes stored provider keys unreadable; changing
+`SESSION_SECRET` signs every admin out.
+
+The API is server-to-server; any key used from a browser is readable by that
+page's visitors, so set `CORS_ORIGINS` only for origins that truly need it.
+
+Provider credentials are not environment variables — after first login, open
 Admin → Providers and enter each provider's API key and sender identity
 (sender id for BulkSMSBD; username + sender name for MiMSMS). They're stored
-AES-GCM-encrypted in D1 (`ENCRYPTION_KEY`) and changes apply immediately.
+AES-GCM-encrypted (`ENCRYPTION_KEY`) and changes apply to the next send.
 Disabling a provider there is a kill switch: no app dispatches through it,
 whatever its own provider plan says.
-Local dev runs with `FAKE_SMS=true`, so no credentials are needed; to hit
-real providers locally, set `FAKE_SMS=false` in `.dev.vars` and enter
-credentials in the UI.
 
-### 6. Configuration (`wrangler.jsonc`)
+## Deploy on the VPS
 
-- `CORS_ORIGINS` — browser origins allowed to call `/v1` (comma-separated),
-  `*` for any, empty for none. The API is server-to-server; any key used from
-  a browser is readable by that page's visitors, so list only origins that
-  truly need it.
-- `ratelimits` — `SEND_LIMITER` (per app, send/job requests per minute) and
-  `LOGIN_LIMITER` (per IP, admin sign-in attempts per minute).
-- Queue consumer `max_concurrency` caps parallel chunk sends (provider rate
-  limits, D1 write contention).
-- `assets` — files in `public/` (admin scripts, favicon) are served as
-  Workers Static Assets without invoking the Worker, so they don't count
-  toward Worker requests. Their response headers go in `public/_headers`.
+1. **Image.** CI (`.github/workflows/ci.yml`) typechecks and tests every
+   push, and on `master` publishes `ghcr.io/shihabmridha/sms-worker:latest`
+   (and `:<sha>`). Or build on the VPS: `docker compose build`.
+2. **Network.** The app joins Caddy's existing `tunnel` network
+   (`compose.yaml`), with no published port; Caddy reaches it as
+   `sms-worker:3000`.
+3. **Environment.** Copy `.env.example` to `.env` next to `compose.yaml` and
+   set the secrets and `FAKE_SMS=false`.
+4. **Caddy and Cloudflare.** Add the blocks from `deploy/Caddyfile.example`
+   and reload Caddy. The DNS record for `sms.shihabmridha.com` can be
+   proxied (orange cloud): set SSL/TLS to **Full (strict)**, and keep Bot
+   Fight Mode or "Under Attack" challenges off `sms.`, since Apps' servers
+   can't solve them.
+5. **Start.** `docker compose up -d`, then `docker compose logs -f`, and sign
+   in to the admin UI once.
+6. **Provider allowlisting.** Give each provider the VPS's outbound address
+   (`curl -4 https://ifconfig.me` on the VPS).
+
+Updating: `docker compose pull && docker compose up -d`. Shutdown stops
+accepting connections, then waits up to 20 s for requests in progress (a
+Send waiting on a provider) and running Send Rounds, then up to 5 s for
+their history writes. A round cut off is picked up again at the next start
+(at-least-once, see Notes).
+
+**Backups.** The SQLite file is the whole system of record. Nightly, from the
+VPS's crontab, and copy the result off the machine:
+
+```sh
+docker compose exec -T sms-worker bun scripts/backup.ts /data/backups/sms-$(date +%F).db
+```
+
+Exactly one container may run against the volume at a time.
+
+## Moving from Cloudflare Workers
+
+One-time cutover from the old Worker (D1, KV, R2, Queues):
+
+1. Get the VPS address allowlisted at every provider (step 6 above).
+2. Stop submitting Jobs to the Worker and wait until none is `queued` or
+   `running` (Admin dashboard): Job payloads lived in R2 and are not moved.
+3. Export D1 and import it into a new SQLite file, on your own machine (it
+   has wrangler's Cloudflare login and this repo):
+
+   ```sh
+   npx wrangler d1 export sms-worker --remote --output d1.sql
+   bun scripts/import-d1.ts d1.sql ./data/sms.db
+   ```
+
+   The script records the migrations D1 had applied, then applies the newer
+   ones. Before cutover, run it once against a real export and check the
+   printed row counts against the admin dashboard. Then copy the file to the
+   VPS and into the `sms-data` volume before the first `up`, from the
+   directory holding `compose.yaml`:
+
+   ```sh
+   scp ./data/sms.db <vps>:~/sms-worker/import/sms.db
+   docker compose run --rm -v "$PWD/import:/import:ro" sms-worker cp /import/sms.db /data/sms.db
+   ```
+
+   The copy runs as the container's `bun` user, so the file in the volume
+   gets the right owner.
+4. Use the **same** `ENCRYPTION_KEY` and `SESSION_SECRET` as the Worker, or
+   stored provider credentials stop decrypting.
+5. Start the container and send a test SMS through each provider.
+6. Remove the Worker's custom domain, then add a proxied A record for
+   `sms.shihabmridha.com` pointing at the VPS.
+7. Keep the Worker deployed but unrouted for a week as a rollback, then delete
+   the D1 database, KV namespace, R2 bucket and queues.
+
+API keys are stored as hashes and carried over; Apps change nothing. Admin
+passwords carry over too, and are re-hashed with argon2id at the next
+sign-in.
 
 ## API
 
@@ -212,17 +236,6 @@ for a different body. Failed (non-2xx) requests don't keep the key.
 If the key can't be recorded, `/sms/jobs` returns 503 rather than submitting
 without it; `/sms/send` can proceed without idempotency.
 
-### IP allowlist
-
-An app can turn on an IP allowlist (Admin → Apps → Configuration): IPv4 or
-IPv6 addresses and CIDR ranges. While it's on, every write request (`POST`
-`/sms/send` and `/sms/jobs`, template create/update/delete, `PUT /providers`)
-from any other address gets `403 {"error": "ip not allowed", "ip": "<your
-address>"}`. `GET` requests (job progress, messages, templates) work from
-anywhere. The address checked is Cloudflare's `CF-Connecting-IP`. A server
-with IPv6 usually connects over IPv6, so list its IPv6 address as well.
-See ADR 0006.
-
 ### Request limits
 
 - `/sms/send`: body ≤ 256 KiB, ≤ 100 recipients.
@@ -241,16 +254,14 @@ See ADR 0006.
 ## Notes
 
 - Delivery is **at-least-once** end to end (provider failover, send rounds,
-  queue redelivery); duplicates are preferred over silent loss, and are
-  confined to a crash during a send itself. See CONTEXT.md "Dispatch" and
-  ADR 0005.
+  chunks rerun after a crash or restart); duplicates are preferred over
+  silent loss, and are confined to a crash during a send itself. See
+  CONTEXT.md "Dispatch" and ADR 0005.
 - Phone numbers: `^\+?[0-9]{11,14}$`, stored as given; MiMSMS 880-prefixing
   happens inside its adapter only.
-- Sizing constants (chunk 250, sync cap 100, job cap 50k) are tuned for
-  **Workers Free** limits — see `src/shared/constants.ts` before raising.
-- API key rotation, app activate/deactivate, quota and IP allowlist changes take effect
-  immediately (D1 is authoritative for auth — see ADR 0003). Global provider
-  credential saves (ADR 0004) and per-app provider/masking changes made
-  through the UI/API invalidate app caches (KV) instantly; anything else
-  refreshes within 5 minutes.
+- Chunk size (250) and chunk concurrency (5) bound how hard one Job hits the
+  providers — see `src/shared/constants.ts` before raising.
+- Every admin or API change (key rotation, activate/deactivate, quota,
+  provider credentials and plans, masking profiles, templates)
+  applies to the very next request: nothing is cached.
 - Changing an admin password signs out that admin's other sessions.

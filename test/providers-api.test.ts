@@ -1,15 +1,14 @@
-import { env } from "cloudflare:test";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it } from "bun:test";
 import { providersRoutes } from "../src/api/providers";
-import { getAppProviderPlan, getDb, upsertGlobalProvider } from "../src/db";
+import { getAppProviderPlan, upsertGlobalProvider } from "../src/db";
 import type { AppEnv } from "../src/shared/types";
 import { getAppProviderRows } from "../src/ui/data";
-import { resetDatabase } from "./helpers";
+import { env, resetDatabase, sqlite } from "./helpers";
 
 beforeEach(resetDatabase);
-const db = getDb(env);
+const db = env.db;
 
 function request(body: unknown) {
   const app = new Hono<AppEnv>();
@@ -26,7 +25,7 @@ it.each([
 ])("invalid provider plans are rejected before writing any rows (%j)", async (...rows) => {
   const res = await request(rows);
   expect(res.status).toBe(400);
-  expect(await env.DB.prepare("SELECT count(*) AS count FROM app_providers").first("count")).toBe(0);
+  expect(sqlite.query<{ count: number }, []>("SELECT count(*) AS count FROM app_providers").get()?.count).toBe(0);
 });
 
 it("a partial per-app override renders inherited providers as disabled", async () => {

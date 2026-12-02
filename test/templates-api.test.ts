@@ -1,8 +1,7 @@
-import { resetDatabase } from "./helpers";
-import { env } from "cloudflare:test";
+import { env, resetDatabase, sqlite } from "./helpers";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "bun:test";
 
 import { templatesRoutes } from "../src/api/templates";
 import { MAX_MESSAGE_LENGTH } from "../src/shared/constants";
@@ -108,7 +107,7 @@ describe("GET /templates", () => {
 });
 
 describe("POST /templates", () => {
-  it.each([null, [], 12, "text"])("400 for a non-object JSON body (%j)", async (body) => {
+  it.each([[null], [[]], [12], ["text"]])("400 for a non-object JSON body (%j)", async (body) => {
     const res = await postTemplate(APP_A, body);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "body must be a JSON object" });
@@ -225,7 +224,7 @@ describe("PUT /templates/:id", () => {
     // Force an old updatedAt directly, since two calls within the same test
     // can land in the same unix second (updatedAt granularity), which would
     // make a naive "changed" assertion flaky.
-    await env.DB.prepare("UPDATE templates SET updated_at = 1000 WHERE id = ?").bind(id).run();
+    sqlite.run("UPDATE templates SET updated_at = 1000 WHERE id = ?", [id]);
 
     const res = await putTemplate(APP_A, id, { body: "new-body" });
     expect(res.status).toBe(200);

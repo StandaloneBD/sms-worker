@@ -1,7 +1,7 @@
 /** GET/POST /apps/:id/templates/:templateId — edit a single template. */
 
 import type { Context } from "hono";
-import { getDb, isUniqueConstraintError } from "../../db";
+import { isUniqueConstraintError } from "../../db";
 import { getAppById, getTemplate, updateTemplate } from "../../db/queries";
 import { MAX_MESSAGE_LENGTH, MAX_TEMPLATE_NAME_LENGTH } from "../../shared/constants";
 import type { AppEnv } from "../../shared/types";
@@ -19,7 +19,7 @@ export async function templateEditGet(c: Context<AppEnv>): Promise<Response> {
     return c.html(<NotFoundPage flash={readFlash(c)} what="Template" />, 404);
   }
 
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) {
     return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
@@ -92,7 +92,7 @@ export async function templateEditPost(c: Context<AppEnv>): Promise<Response> {
     return c.html(<NotFoundPage flash={readFlash(c)} what="Template" />, 404);
   }
 
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) {
     return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);

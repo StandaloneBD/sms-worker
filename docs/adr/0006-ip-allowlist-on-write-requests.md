@@ -1,6 +1,17 @@
 # 0006: Per-App IP Allowlist on Write Requests
 
-Status: accepted (2026-10-22)
+Status: withdrawn (2026-12-03): the IP Allowlist was removed. sms-worker is
+an internal service on our own VPS; who may reach it is controlled at the
+network level (Cloudflare, Caddy, the VPS firewall), and per-App lists cost
+a trusted-proxy setup (ADR 0007) for little gain. Migration 0007 drops the
+`apps` columns. What follows is the record of the decision as it was.
+
+Earlier: accepted (2026-10-22); amended by ADR 0007 (Bun migration,
+2026-11-18). The Caller Address comes from `X-Real-IP`, set by Caddy and trusted
+only from Caddy's single fixed address (not the Docker subnet), instead of
+`CF-Connecting-IP`. The allowlist no
+longer rides in a KV auth verdict, since there is no KV. Scope, matching
+rules, ordering and the 403 body are unchanged.
 
 ## Context
 

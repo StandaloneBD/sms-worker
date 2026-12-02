@@ -1,22 +1,21 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "lib": ["ES2022"],
+    "target": "ES2024",
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
+    "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
     "jsx": "react-jsx",
     "jsxImportSource": "hono/jsx",
-    // Explicit allowlist: without this, tsc auto-includes every @types/*
-    // package found anywhere under node_modules (transitively, including
-    // vitest's), which would leak ambient globals into Worker source. None
-    // needed here — Env/bindings come from worker-configuration.d.ts.
-    "types": []
+    // Explicit allowlist: only Bun's globals (Bun.*, bun:sqlite, node:*),
+    // nothing auto-included from other @types packages.
+    "types": ["bun"]
   },
-  "include": ["src/**/*", "worker-configuration.d.ts", "drizzle.config.ts"]
+  "include": ["src/**/*", "scripts/**/*", "drizzle.config.ts"]
 }

@@ -1,13 +1,13 @@
 /**
- * Provider circuit breaker, kept in isolate memory. When a provider's
+ * Provider circuit breaker, kept in process memory. When a provider's
  * attempts keep ending in transport failures (timeouts, 5xx, network), every
  * dispatch would otherwise wait out its full 10–30 s timeout before failing
  * over. After BREAKER_FAILURE_THRESHOLD such attempts in a row the provider
  * is moved to the back of the order for BREAKER_OPEN_SECONDS — demoted, not
  * removed, so it is still tried when everything ahead of it fails.
  *
- * Isolate-local on purpose: it costs no storage round trip on the send path
- * and each isolate learns within a few requests. A provider that answers at
+ * In memory on purpose: it costs no storage round trip on the send path,
+ * and the one process (ADR 0007) learns within a few requests. A provider that answers at
  * all (accepting or declining) is reachable and resets its streak.
  */
 

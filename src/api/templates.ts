@@ -3,7 +3,7 @@
  */
 
 import { Hono } from "hono";
-import { createTemplate, deleteTemplate, getDb, isUniqueConstraintError, listTemplates, updateTemplate } from "../db";
+import { createTemplate, deleteTemplate, isUniqueConstraintError, listTemplates, updateTemplate } from "../db";
 import { MAX_MESSAGE_LENGTH, MAX_TEMPLATE_NAME_LENGTH } from "../shared/constants";
 import type { AppEnv } from "../shared/types";
 import { fail, jsonObject, parseIdParam, readJsonBody } from "./validate";
@@ -27,13 +27,13 @@ function validateBody(body: unknown): string {
 }
 
 templatesRoutes.get("/templates", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const rows = await listTemplates(db, c.var.app.id);
   return c.json(rows, 200);
 });
 
 templatesRoutes.post("/templates", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const raw = jsonObject(await readJsonBody<unknown>(c));
   const name = validateName(raw.name);
   const body = validateBody(raw.body);
@@ -47,7 +47,7 @@ templatesRoutes.post("/templates", async (c) => {
 });
 
 templatesRoutes.put("/templates/:id", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const id = parseIdParam(c.req.param("id"));
   const raw = jsonObject(await readJsonBody<unknown>(c));
   const patch: { name?: string; body?: string } = {};
@@ -67,7 +67,7 @@ templatesRoutes.put("/templates/:id", async (c) => {
 });
 
 templatesRoutes.delete("/templates/:id", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const id = parseIdParam(c.req.param("id"));
   const ok = await deleteTemplate(db, c.var.app.id, id);
   if (!ok) return fail(404, "template not found");

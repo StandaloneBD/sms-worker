@@ -1,12 +1,13 @@
-import { env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
-import { getDb, insertMessages, listMessagesByJob, listRecentMessages, purgeOlderThan } from "../src/db";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { insertMessages, listMessagesByJob, listRecentMessages, purgeOlderThan, type Db } from "../src/db";
+import * as schema from "../src/db/schema";
 import { jobChunks, jobs, messages } from "../src/db/schema";
 import { appBreakdown, dailyVolume, deliveryStats } from "../src/ui/data";
-import { resetDatabase } from "./helpers";
+import { env, resetDatabase, sqlite } from "./helpers";
 
 beforeEach(resetDatabase);
-const db = getDb(env);
+const db = env.db;
 const DAY = 86400;
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -54,39 +55,27 @@ describe("retention purge", () => {
 });
 
 /**
- * D1 bills rows read, so a query that scans a whole table or sorts every
- * matching row grows with history rather than with the page asked for. Each
- * statement the helpers below send is run through EXPLAIN QUERY PLAN with
- * its real bindings.
+ * A query that scans a whole table or sorts every matching row grows with
+ * history rather than with the page asked for — and bun:sqlite blocks the
+ * event loop while it runs. Each statement the helpers below send is run
+ * through EXPLAIN QUERY PLAN with its real bindings.
  */
 describe("query plans stay bounded", () => {
   /** One plan (its EXPLAIN detail lines) per statement `run` sends. */
-  async function plansOf(run: (recorded: ReturnType<typeof getDb>) => Promise<unknown>): Promise<string[][]> {
-    const statements: { sql: string; args: unknown[] }[] = [];
-    const recording = new Proxy(env.DB, {
-      get(target, prop) {
-        if (prop !== "prepare") return Reflect.get(target, prop).bind(target);
-        return (sql: string) => {
-          const stmt = target.prepare(sql);
-          return new Proxy(stmt, {
-            get(s, p) {
-              if (p !== "bind") return Reflect.get(s, p).bind(s);
-              return (...args: unknown[]) => {
-                statements.push({ sql, args });
-                return s.bind(...args);
-              };
-            },
-          });
-        };
-      },
+  async function plansOf(run: (recorded: Db) => Promise<unknown>): Promise<string[][]> {
+    const statements: { sql: string; params: unknown[] }[] = [];
+    const recording = drizzle({
+      client: sqlite,
+      schema,
+      logger: { logQuery: (sql, params) => statements.push({ sql, params }) },
     });
-    await run(getDb({ ...env, DB: recording }));
-    const plans: string[][] = [];
-    for (const { sql, args } of statements) {
-      const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...args).all<{ detail: string }>();
-      plans.push(results.map((r) => r.detail));
-    }
-    return plans;
+    await run(recording);
+    return statements.map(({ sql, params }) =>
+      sqlite
+        .query<{ detail: string }, any[]>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...(params as any[]))
+        .map((r) => r.detail),
+    );
   }
 
   /** A full pass over a history table (bar the partial index of unfinished
@@ -100,16 +89,16 @@ describe("query plans stay bounded", () => {
     );
 
   it.each([
-    ["a job's messages", (d: ReturnType<typeof getDb>) => listMessagesByJob(d, "job", { limit: 50, offset: 0 }), "messages_job_idx"],
-    ["a job's messages below a cursor", (d: ReturnType<typeof getDb>) => listMessagesByJob(d, "job", { limit: 50, before: 1000 }), "messages_job_idx"],
-    ["an app's messages", (d: ReturnType<typeof getDb>) => listRecentMessages(d, { appId: 1, limit: 21, offset: 0 }), "messages_app_created_idx"],
-    ["an app's failed messages", (d: ReturnType<typeof getDb>) => listRecentMessages(d, { appId: 1, failedOnly: true, limit: 21, offset: 0 }), "messages_app_failed_idx"],
-    ["overall stats", (d: ReturnType<typeof getDb>) => deliveryStats(d), "jobs_unfinished_idx"],
-    ["an app's stats", (d: ReturnType<typeof getDb>) => deliveryStats(d, 1), "jobs_unfinished_idx"],
-    ["overall daily volume", (d: ReturnType<typeof getDb>) => dailyVolume(d), "jobs_created_idx"],
-    ["an app's daily volume", (d: ReturnType<typeof getDb>) => dailyVolume(d, { appId: 1 }), "jobs_app_created_idx"],
-    ["an app's failure reasons", (d: ReturnType<typeof getDb>) => appBreakdown(d, 1, 7), "messages_app_failed_idx"],
-    ["the retention purge", (d: ReturnType<typeof getDb>) => purgeOlderThan(d, 90, { batchRows: 10, maxBatches: 1 }), "messages_job_idx"],
+    ["a job's messages", (d: Db) => listMessagesByJob(d, "job", { limit: 50, offset: 0 }), "messages_job_idx"],
+    ["a job's messages below a cursor", (d: Db) => listMessagesByJob(d, "job", { limit: 50, before: 1000 }), "messages_job_idx"],
+    ["an app's messages", (d: Db) => listRecentMessages(d, { appId: 1, limit: 21, offset: 0 }), "messages_app_created_idx"],
+    ["an app's failed messages", (d: Db) => listRecentMessages(d, { appId: 1, failedOnly: true, limit: 21, offset: 0 }), "messages_app_failed_idx"],
+    ["overall stats", (d: Db) => deliveryStats(d), "jobs_unfinished_idx"],
+    ["an app's stats", (d: Db) => deliveryStats(d, 1), "jobs_unfinished_idx"],
+    ["overall daily volume", (d: Db) => dailyVolume(d), "jobs_created_idx"],
+    ["an app's daily volume", (d: Db) => dailyVolume(d, { appId: 1 }), "jobs_app_created_idx"],
+    ["an app's failure reasons", (d: Db) => appBreakdown(d, 1, 7), "messages_app_failed_idx"],
+    ["the retention purge", (d: Db) => purgeOlderThan(d, 90, { batchRows: 10, maxBatches: 1 }), "messages_job_idx"],
   ])("%s", async (_, run, index) => {
     const plans = await plansOf(run);
     expect(plans.flatMap(unbounded)).toEqual([]);

@@ -5,9 +5,8 @@
  */
 
 import { Hono } from "hono";
-import { getAppProviderPlan, getDb, listMaskingProfiles, upsertAppProviders } from "../db";
+import { getAppProviderPlan, listMaskingProfiles, upsertAppProviders } from "../db";
 import { requestBodyLimit } from "../shared/body-limit";
-import { invalidateAppConfig } from "../core/plan";
 import { PROVIDER_NAMES } from "../shared/types";
 import type { AppEnv, ProviderName } from "../shared/types";
 import { fail, readJsonBody } from "./validate";
@@ -51,25 +50,24 @@ function parseProviderRows(raw: unknown): ProviderRowInput[] {
 }
 
 providersRoutes.get("/providers", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const plan = await getAppProviderPlan(db, c.var.app.id);
   return c.json({ plan, providers: PROVIDER_NAMES }, 200);
 });
 
 providersRoutes.put("/providers", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const raw = await readJsonBody<unknown>(c);
   const rows = parseProviderRows(raw);
 
   await upsertAppProviders(db, rows.map((row) => ({ ...row, appId: c.var.app.id })));
-  await invalidateAppConfig(c.env, c.var.app.id);
 
   const plan = await getAppProviderPlan(db, c.var.app.id);
   return c.json({ plan }, 200);
 });
 
 providersRoutes.get("/masking-profiles", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const rows = await listMaskingProfiles(db, c.var.app.id);
   const profiles = rows.map((row) => ({
     id: row.id,

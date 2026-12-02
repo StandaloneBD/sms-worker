@@ -1,30 +1,32 @@
-import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import worker from "../src";
-import { createAdmin, getAdminByUsername, getDb, listApps } from "../src/db";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { app as server } from "../src/app";
+import { createAdmin, getAdminByUsername, listApps } from "../src/db";
+import type { RequestEnv } from "../src/services";
 import { hashPassword, signSession, timingSafeEqualStr, verifySession } from "../src/shared/crypto";
 import { SESSION_COOKIE } from "../src/shared/constants";
-import { resetDatabase } from "./helpers";
+import { config, env, randomIp, resetDatabase } from "./helpers";
 
 beforeEach(resetDatabase);
-const db = getDb(env);
+const db = env.db;
+const SECRET = config.sessionSecret;
 
-async function request(path: string, init: RequestInit = {}, bindings: Env = env) {
-  const ctx = createExecutionContext();
-  const res = await worker.fetch(new Request(`https://sms.test${path}`, init), bindings, ctx);
-  await waitOnExecutionContext(ctx);
+/** One request through the whole app; best-effort history writes are
+ *  waited for, so the next request sees them. */
+async function request(path: string, init: RequestInit = {}, bindings: RequestEnv = env) {
+  const res = await server.fetch(new Request(`https://sms.test${path}`, init), bindings);
+  await bindings.background.drain(1000);
   return res;
 }
 
-function login(password: string, bindings: Env = env) {
-  return request("/admin/login", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://sms.test", "cf-connecting-ip": crypto.randomUUID() }, body: new URLSearchParams({ username: "admin", password }) }, bindings);
+function login(password: string, bindings: RequestEnv = env) {
+  return request("/admin/login", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://sms.test", "x-real-ip": randomIp() }, body: new URLSearchParams({ username: "admin", password }) }, bindings);
 }
 
 describe("admin sessions", () => {
   it("registers an app, sends with its key, rotates it, and immediately deactivates the replacement", async () => {
     const passwordHash = await hashPassword("admin-password");
     const admin = await createAdmin(db, { username: "admin", passwordHash });
-    const token = await signSession(env, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
+    const token = await signSession(SECRET, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
     const headers = { cookie: `${SESSION_COOKIE}=${token}`, origin: "https://sms.test", "content-type": "application/x-www-form-urlencoded" };
     const created = await request("/admin/apps", { method: "POST", headers, body: new URLSearchParams({ name: "integration-app" }) });
     expect(created.status).toBe(200);
@@ -47,7 +49,7 @@ describe("admin sessions", () => {
     const wrong = await login("incorrect");
     expect(wrong.headers.get("set-cookie")).toBeNull();
     expect(await getAdminByUsername(db, "admin")).toBeUndefined();
-    const res = await login(env.ADMIN_BOOTSTRAP_PASSWORD);
+    const res = await login(config.adminBootstrapPassword);
     expect(res.status).toBe(303);
     expect(res.headers.get("set-cookie")).toContain("HttpOnly");
     expect(res.headers.get("set-cookie")).toContain("Secure");
@@ -56,7 +58,7 @@ describe("admin sessions", () => {
   it("revokes other sessions on password change while renewing the current one", async () => {
     const oldHash = await hashPassword("old-password");
     const admin = await createAdmin(db, { username: "admin", passwordHash: oldHash });
-    const token = await signSession(env, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
+    const token = await signSession(SECRET, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
     const cookie = `${SESSION_COOKIE}=${token}`;
     const res = await request("/admin/settings", { method: "POST", headers: { cookie, origin: "https://sms.test", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ currentPassword: "old-password", newPassword: "new-password" }) });
     expect(res.status).toBe(303);
@@ -66,20 +68,14 @@ describe("admin sessions", () => {
     expect((await request("/admin", { headers: { cookie: freshCookie } })).status).toBe(200);
   });
   it("rejects sessions for deleted admins", async () => {
-    const token = await signSession(env, { adminId: 999, version: 0 }, Math.floor(Date.now() / 1000) + 3600);
+    const token = await signSession(SECRET, { adminId: 999, version: 0 }, Math.floor(Date.now() / 1000) + 3600);
     expect((await request("/admin", { headers: { cookie: `${SESSION_COOKIE}=${token}` } })).headers.get("location")).toBe("/admin/login");
   });
   it("throttles login attempts before password hashing", async () => {
-    const limit = vi.fn(async () => ({ success: false }));
-    const res = await login(env.ADMIN_BOOTSTRAP_PASSWORD, { ...env, LOGIN_LIMITER: { limit } });
+    const res = await login(config.adminBootstrapPassword, { ...env, loginLimiter: { limit: () => false } });
     expect(res.status).toBe(303);
     expect(res.headers.get("location")).toContain("Too+many+sign-in+attempts");
     expect(await getAdminByUsername(db, "admin")).toBeUndefined();
-  });
-  it("lets sign-in through when the login limiter itself fails", async () => {
-    const limit = vi.fn(async () => { throw new Error("limiter down"); });
-    const res = await login(env.ADMIN_BOOTSTRAP_PASSWORD, { ...env, LOGIN_LIMITER: { limit } });
-    expect(res.headers.get("location")).toBe("/admin");
   });
   it("admin responses containing credentials cannot be cached or framed", async () => {
     const res = await request("/admin/login");
@@ -91,7 +87,7 @@ describe("admin sessions", () => {
 describe("message history", () => {
   it("shows the text each recipient was sent, whether stored on the message or only on its job", async () => {
     const admin = await createAdmin(db, { username: "admin", passwordHash: await hashPassword("admin-password") });
-    const token = await signSession(env, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
+    const token = await signSession(SECRET, { adminId: admin.id, version: admin.sessionVersion }, Math.floor(Date.now() / 1000) + 3600);
     const cookie = `${SESSION_COOKIE}=${token}`;
     const created = await request("/admin/apps", { method: "POST", headers: { cookie, origin: "https://sms.test", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ name: "history-app" }) });
     const key = (await created.text()).match(/sk_[a-f0-9]{48}/)![0];
@@ -130,8 +126,8 @@ describe("CSRF", () => {
 it("compares secret strings and rejects tampered/expired session tokens", async () => {
   expect(await timingSafeEqualStr("short", "much longer")).toBe(false);
   expect(await timingSafeEqualStr("same", "same")).toBe(true);
-  const token = await signSession(env, { adminId: 1, version: 2 }, Math.floor(Date.now() / 1000) + 100);
-  expect(await verifySession(env, token)).toEqual({ adminId: 1, version: 2 });
-  expect(await verifySession(env, token + "tampered")).toBeNull();
-  expect(await verifySession(env, await signSession(env, { adminId: 1, version: 2 }, 1))).toBeNull();
+  const token = await signSession(SECRET, { adminId: 1, version: 2 }, Math.floor(Date.now() / 1000) + 100);
+  expect(await verifySession(SECRET, token)).toEqual({ adminId: 1, version: 2 });
+  expect(await verifySession(SECRET, token + "tampered")).toBeNull();
+  expect(await verifySession(SECRET, await signSession(SECRET, { adminId: 1, version: 2 }, 1))).toBeNull();
 });

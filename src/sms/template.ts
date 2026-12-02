@@ -15,7 +15,7 @@ export function renderTemplate(body: string, vars: Record<string, string> | unde
 
 /**
  * The body-source rule for one recipient, shared by the sync route, job
- * submission and the queue consumer so they can't disagree: an explicit
+ * submission and the Chunk runner so they can't disagree: an explicit
  * per-recipient message wins, then a template render, then the request-level
  * message. Undefined when none applies.
  */

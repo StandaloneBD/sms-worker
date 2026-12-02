@@ -1,0 +1,24 @@
+# One instance only: the SQLite file and the in-process Chunk runner assume a
+# single writer (docs/adr/0007). Secrets come from .env (see .env.example).
+services:
+  sms-worker:
+    image: ghcr.io/shihabmridha/sms-worker:latest
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - sms-data:/data
+    # Requests in progress and running rounds get up to 20 s to finish on
+    # shutdown, history writes 5 s more (src/server.ts).
+    stop_grace_period: 30s
+    # No published ports: Caddy reaches the app as sms-worker:3000 over its
+    # existing `tunnel` network (README "Deploy on the VPS").
+    networks:
+      - tunnel
+
+volumes:
+  sms-data:
+
+networks:
+  tunnel:
+    external: true

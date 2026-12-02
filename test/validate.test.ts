@@ -1,5 +1,5 @@
 import { HTTPException } from "hono/http-exception";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 
 import { normalizeRecipients } from "../src/api/validate";
 import { MAX_VARS_KEYS, MAX_VAR_VALUE_LENGTH } from "../src/shared/constants";
@@ -14,7 +14,7 @@ function expectFail(fn: () => unknown, status: number, messageMatch: RegExp | st
   } catch (err) {
     expect(err).toBeInstanceOf(HTTPException);
     const httpErr = err as HTTPException;
-    expect(httpErr.status).toBe(status);
+    expect(httpErr.status as number).toBe(status);
     if (typeof messageMatch === "string") {
       expect(httpErr.message).toBe(messageMatch);
     } else {

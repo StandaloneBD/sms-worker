@@ -1,7 +1,6 @@
 /** GET /apps/:id/messages?status=&offset= — an App's recent messages, all or failed only. */
 
 import type { Context } from "hono";
-import { getDb } from "../../db";
 import { getAppById, listRecentMessages } from "../../db/queries";
 import type { AppEnv } from "../../shared/types";
 import { AppHeader, Empty, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef } from "../components";
@@ -12,7 +11,7 @@ import { formatTs, PAGE_SIZE, parseId, parseOffset } from "../util";
 
 export async function messagesGet(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = id === null ? undefined : await getAppById(db, id);
   if (!app) return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
 

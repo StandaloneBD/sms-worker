@@ -1,13 +1,13 @@
 /**
  * GET/POST /apps (list + create) and an App's configuration page
- * (/apps/:id/config): activate toggle, key rotation, IP allowlist, daily quota, provider
+ * (/apps/:id/config): activate toggle, key rotation, daily quota, provider
  * plan, masking profiles, and template create/delete (edit lives on its own
  * page, see ./templates). Its overview, jobs and messages are ./app-overview,
  * ./jobs and ./messages.
  */
 
 import type { Context } from "hono";
-import { getDb, isUniqueConstraintError } from "../../db";
+import { isUniqueConstraintError } from "../../db";
 import {
   createApp,
   createMaskingProfile,
@@ -22,19 +22,10 @@ import {
   rotateAppKey,
   setAppActive,
   setAppDailyQuota,
-  setAppIpAllowlist,
   upsertAppProviders,
 } from "../../db/queries";
-import { invalidateAppConfig } from "../../core/plan";
-import { invalidateAppAuthCache, toAuthedApp, writeAppAuthCache } from "../../core/auth-cache";
 import { encryptSecret, generateApiKey } from "../../shared/crypto";
-import {
-  MAX_IP_ALLOWLIST_ENTRIES,
-  MAX_MESSAGE_LENGTH,
-  MAX_TEMPLATE_NAME_LENGTH,
-  usageDay,
-} from "../../shared/constants";
-import { normalizeIpEntry } from "../../shared/ip";
+import { MAX_MESSAGE_LENGTH, MAX_TEMPLATE_NAME_LENGTH, usageDay } from "../../shared/constants";
 import { PROVIDER_NAMES } from "../../shared/types";
 import type { AppEnv, ProviderName } from "../../shared/types";
 import { AppHeader, Empty, Kv, NotFoundPage, PageHeader, Panel, Segments } from "../components";
@@ -78,7 +69,7 @@ function ApiKeyReveal({ appName, backHref, apiKey }: { appName: string; backHref
 /* ------------------------------------------------------------------ */
 
 export async function appsListGet(c: Context<AppEnv>): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const apps = await listApps(db);
   const flash = readFlash(c);
 
@@ -146,7 +137,7 @@ export async function appsCreatePost(c: Context<AppEnv>): Promise<Response> {
     return redirectFlash(c, adminPath("/apps"), "App name must be 1-64 characters.", "error");
   }
 
-  const db = getDb(c.env);
+  const db = c.env.db;
   const generated = await generateApiKey();
 
   let app: { id: number; name: string };
@@ -172,7 +163,7 @@ export async function appConfigGet(c: Context<AppEnv>): Promise<Response> {
     return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
   }
 
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) {
     return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
@@ -182,26 +173,19 @@ export async function appConfigGet(c: Context<AppEnv>): Promise<Response> {
 
 type AppRow = NonNullable<Awaited<ReturnType<typeof getAppById>>>;
 
-/** An IP allowlist submission that failed validation, shown back in the form
- *  so the admin can correct it instead of typing it all again. */
-interface IpAllowlistDraft {
-  enabled: boolean;
-  entries: string;
-}
-
 async function renderAppConfig(
   c: Context<AppEnv>,
   app: AppRow,
-  opts: { flash?: Flash; ipAllowlistDraft?: IpAllowlistDraft },
+  opts: { flash?: Flash },
 ): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const [providerRows, profiles, templates, usedToday] = await Promise.all([
     getAppProviderRows(db, app.id),
     listMaskingProfiles(db, app.id),
     listTemplates(db, app.id),
     getAppUsage(db, app.id, usageDay()),
   ]);
-  const { flash, ipAllowlistDraft } = opts;
+  const { flash } = opts;
   // Listed in priority order, which is the order this app's sends try them in.
   const planRows = [...providerRows].sort((a, b) => a.priority - b.priority);
   const nextRank = rankCounter();
@@ -212,7 +196,6 @@ async function renderAppConfig(
 
       <nav class="jump" aria-label="Configuration sections">
         <a href="#access">Access</a>
-        <a href="#ip-allowlist">IP allowlist</a>
         <a href="#quota">Daily quota</a>
         <a href="#providers">Provider plan</a>
         <a href="#masking">Masking profiles</a>
@@ -252,43 +235,6 @@ async function renderAppConfig(
             { label: "Registered", value: <span class="mono">{formatTs(app.createdAt)}</span> },
           ]}
         />
-      </Panel>
-
-      <Panel id="ip-allowlist" title="IP allowlist">
-        <form method="post" action={adminPath(`/apps/${app.id}/ip-allowlist`)}>
-          <div class="field">
-            <label class="switch-label">
-              <input
-                class="switch"
-                type="checkbox"
-                name="enabled"
-                value="on"
-                checked={ipAllowlistDraft ? ipAllowlistDraft.enabled : app.ipAllowlistEnabled}
-              />
-              Only these addresses may send or make changes
-            </label>
-          </div>
-          <div class="field field-narrow">
-            <label for="ip-allowlist-entries">Addresses, one per line</label>
-            <textarea
-              class="input mono"
-              id="ip-allowlist-entries"
-              name="entries"
-              rows={4}
-              placeholder={"203.0.113.7\n198.51.100.0/28\n2001:db8::/48"}
-            >{ipAllowlistDraft ? ipAllowlistDraft.entries : app.ipAllowlist.join("\n")}</textarea>
-          </div>
-          <p class="hint">
-            IPv4 or IPv6 addresses, or CIDR ranges. When on, sends, jobs and template or provider changes from
-            any other address get a 403; reads such as job status stay open. A server with IPv6 usually reaches
-            the API over IPv6, so add its IPv6 address too. The list is kept while switched off.
-          </p>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary">
-              Save IP allowlist
-            </button>
-          </div>
-        </form>
       </Panel>
 
       <Panel id="quota" title="Daily quota">
@@ -519,7 +465,6 @@ async function renderAppConfig(
         </div>
       </Panel>
     </Layout>,
-    ipAllowlistDraft ? 400 : 200,
   );
 }
 
@@ -534,7 +479,7 @@ async function notFoundOrRedirect(c: Context<AppEnv>, flash?: Flash): Promise<Re
 export async function appQuotaPost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
@@ -544,10 +489,8 @@ export async function appQuotaPost(c: Context<AppEnv>): Promise<Response> {
   if (quota !== null && (!Number.isInteger(quota) || quota < 1)) {
     return redirectFlash(c, appPath(id, "config"), "Daily quota must be a whole number of at least 1.", "error");
   }
+  // Auth reads the row on every request, so the next one sees the new quota.
   await setAppDailyQuota(db, id, quota);
-  // Auth reads D1 first, so the next request already sees the new quota;
-  // the cached verdict is refreshed so a D1 outage doesn't serve the old one.
-  await writeAppAuthCache(c.env, app.keyHash, toAuthedApp({ ...app, dailyQuota: quota }));
   return redirectFlash(
     c,
     appPath(id, "config"),
@@ -555,70 +498,17 @@ export async function appQuotaPost(c: Context<AppEnv>): Promise<Response> {
   );
 }
 
-export async function appIpAllowlistPost(c: Context<AppEnv>): Promise<Response> {
-  const id = parseId(c.req.param("id"));
-  if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
-  const app = await getAppById(db, id);
-  if (!app) return notFoundOrRedirect(c);
-
-  const body = await c.req.parseBody();
-  const draft: IpAllowlistDraft = { enabled: formChecked(body.enabled), entries: formStr(body.entries) };
-  // Rejected input is shown back in the form rather than lost to a redirect.
-  const reject = (message: string) =>
-    renderAppConfig(c, app, { flash: { message, type: "error" }, ipAllowlistDraft: draft });
-
-  const entries: string[] = [];
-  const lines = draft.entries.split(/\r?\n/);
-  for (const [index, line] of lines.entries()) {
-    for (const raw of line.split(/[\s,]+/)) {
-      if (raw === "") continue;
-      const entry = normalizeIpEntry(raw);
-      if (entry === null) {
-        const shown = raw.length > 45 ? `${raw.slice(0, 45)}…` : raw;
-        return reject(`Line ${index + 1}: "${shown}" is not an IP address or CIDR range.`);
-      }
-      if (!entries.includes(entry)) entries.push(entry);
-    }
-  }
-  if (entries.length > MAX_IP_ALLOWLIST_ENTRIES) {
-    return reject(`The IP allowlist can hold at most ${MAX_IP_ALLOWLIST_ENTRIES} entries.`);
-  }
-  const { enabled } = draft;
-  if (enabled && entries.length === 0) {
-    return reject("Add at least one address before turning the IP allowlist on.");
-  }
-
-  await setAppIpAllowlist(db, id, { enabled, entries });
-  // Auth reads D1 first, so the next request already sees the new list; the
-  // cached verdict is refreshed so a D1 outage doesn't serve the old one.
-  await writeAppAuthCache(
-    c.env,
-    app.keyHash,
-    toAuthedApp({ ...app, ipAllowlistEnabled: enabled, ipAllowlist: entries }),
-  );
-  return redirectFlash(
-    c,
-    appPath(id, "config"),
-    enabled
-      ? `IP allowlist on with ${entries.length} ${entries.length === 1 ? "entry" : "entries"}.`
-      : "IP allowlist off: any address may send.",
-  );
-}
-
 export async function appActivePost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
   const body = await c.req.parseBody();
   const desired = formStr(body.active) === "true";
+  // Takes effect on the App's next request: auth reads the row every time.
   await setAppActive(db, id, desired);
-  // Overwrite (not delete) so an outage-time request sees 403 rather than
-  // 503 for a key we know is deactivated (ADR 0003).
-  await writeAppAuthCache(c.env, app.keyHash, toAuthedApp({ ...app, isActive: desired }));
   return redirectFlash(
     c,
     appPath(id, "config"),
@@ -629,18 +519,15 @@ export async function appActivePost(c: Context<AppEnv>): Promise<Response> {
 export async function appRotateKeyPost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
   const generated = await generateApiKey();
+  // The old key stops working on its next request: auth reads the row
+  // every time, and nothing caches it.
   const ok = await rotateAppKey(db, id, generated.hash, generated.prefix);
   if (!ok) return notFoundOrRedirect(c);
-
-  // Purge the OLD key's cache entry so it can't be used to authenticate
-  // during a D1 outage after rotation (ADR 0003). Awaited, not waitUntil,
-  // so the response implies completion.
-  await invalidateAppAuthCache(c.env, app.keyHash);
 
   return c.html(
     <ApiKeyReveal appName={app.name} backHref={appPath(app.id, "config")} apiKey={generated.key} />,
@@ -650,7 +537,7 @@ export async function appRotateKeyPost(c: Context<AppEnv>): Promise<Response> {
 export async function appProvidersPost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
@@ -665,7 +552,6 @@ export async function appProvidersPost(c: Context<AppEnv>): Promise<Response> {
     return redirectFlash(c, appPath(id, "config"), "Priority must be a positive integer.", "error");
   }
   await upsertAppProviders(db, inputs);
-  await invalidateAppConfig(c.env, id);
 
   return redirectFlash(c, appPath(id, "config"), "Provider plan saved.");
 }
@@ -673,7 +559,7 @@ export async function appProvidersPost(c: Context<AppEnv>): Promise<Response> {
 export async function appMaskingCreatePost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
@@ -694,7 +580,7 @@ export async function appMaskingCreatePost(c: Context<AppEnv>): Promise<Response
   const credentialError = providerCredentialError({ apiKey, senderId, senderName, username });
   if (credentialError) return redirectFlash(c, appPath(id, "config"), credentialError, "error");
 
-  const apiKeyEnc = apiKey ? await encryptSecret(c.env, apiKey) : null;
+  const apiKeyEnc = apiKey ? await encryptSecret(c.env.config.encryptionKey, apiKey) : null;
 
   try {
     await createMaskingProfile(db, {
@@ -716,7 +602,6 @@ export async function appMaskingCreatePost(c: Context<AppEnv>): Promise<Response
     );
   }
 
-  await invalidateAppConfig(c.env, id);
   return redirectFlash(c, appPath(id, "config"), "Masking profile added.");
 }
 
@@ -724,14 +609,11 @@ export async function appMaskingDeletePost(c: Context<AppEnv>): Promise<Response
   const id = parseId(c.req.param("id"));
   const profileId = parseId(c.req.param("profileId"));
   if (id === null || profileId === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
   const deleted = await deleteMaskingProfile(db, id, profileId);
-  if (deleted) {
-    await invalidateAppConfig(c.env, id);
-  }
 
   return redirectFlash(
     c,
@@ -744,7 +626,7 @@ export async function appMaskingDeletePost(c: Context<AppEnv>): Promise<Response
 export async function appTemplateCreatePost(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   if (id === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 
@@ -784,9 +666,6 @@ export async function appTemplateCreatePost(c: Context<AppEnv>): Promise<Respons
     throw err;
   }
 
-  // No invalidateAppConfig here: templates aren't KV-cached (unlike masking
-  // profiles / provider plan) — the send path fetches them from D1 by id on
-  // every request, so there's nothing to invalidate.
   return redirectFlash(c, appPath(id, "config"), `Template added. Send it with "templateId": ${created.id}.`);
 }
 
@@ -794,7 +673,7 @@ export async function appTemplateDeletePost(c: Context<AppEnv>): Promise<Respons
   const id = parseId(c.req.param("id"));
   const templateId = parseId(c.req.param("templateId"));
   if (id === null || templateId === null) return notFoundOrRedirect(c);
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = await getAppById(db, id);
   if (!app) return notFoundOrRedirect(c);
 

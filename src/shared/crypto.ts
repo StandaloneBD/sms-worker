@@ -1,15 +1,10 @@
 /**
- * Web Crypto only — no Node `crypto`, no `Math.random`. Every function here
- * runs on the Workers runtime's native SubtleCrypto/getRandomValues.
+ * WebCrypto (Bun implements it natively) plus Bun.password for admin
+ * passwords and node:crypto's constant-time compare. No `Math.random`.
  */
 
-// Sized for the Workers FREE plan's 10ms CPU budget: 100k iterations sits at
-// the runtime's own ceiling and can blow that budget, making admin login fail
-// in production while passing in `wrangler dev` (which doesn't enforce the
-// kill). 40k keeps a few ms of headroom; raise on Workers Paid. Stored hashes
-// embed their iteration count, so changing this never breaks existing admins.
-const PBKDF2_ITERATIONS = 40_000;
-const PBKDF2_SALT_BYTES = 16;
+import { timingSafeEqual } from "node:crypto";
+
 const API_KEY_RANDOM_BYTES = 24; // -> 48 hex chars
 const API_KEY_PREFIX_LENGTH = 10; // "sk_" + 7 hex chars
 const GCM_IV_BYTES = 12;
@@ -24,7 +19,7 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function fromBase64(b64: string): Uint8Array {
+function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -35,23 +30,9 @@ function toBase64Url(bytes: Uint8Array): string {
   return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/**
- * Constant-time byte compare via the Workers-native
- * `crypto.subtle.timingSafeEqual` (throws on length mismatch), falling back
- * to a manual length-checked XOR compare if it's unavailable or throws for
- * another reason.
- */
+/** Constant-time byte compare; false (not a throw) on a length mismatch. */
 function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  try {
-    return crypto.subtle.timingSafeEqual(a, b);
-  } catch {
-    let diff = 0;
-    for (let i = 0; i < a.byteLength; i++) {
-      diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-    }
-    return diff === 0;
-  }
+  return a.byteLength === b.byteLength && timingSafeEqual(a, b);
 }
 
 /** Compares SHA-256 digests, so neither the content nor the length of the
@@ -62,7 +43,7 @@ export async function timingSafeEqualStr(a: string, b: string): Promise<boolean>
     crypto.subtle.digest("SHA-256", encoder.encode(a)),
     crypto.subtle.digest("SHA-256", encoder.encode(b)),
   ]);
-  return crypto.subtle.timingSafeEqual(aHash, bHash);
+  return timingSafeEqual(new Uint8Array(aHash), new Uint8Array(bHash));
 }
 
 /* ------------------------------------------------------------------ */
@@ -96,31 +77,33 @@ export async function sha256Hex(input: string): Promise<string> {
 /* Passwords                                                            */
 /* ------------------------------------------------------------------ */
 
-async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
-    keyMaterial,
-    256,
-  );
-  return new Uint8Array(bits);
-}
-
-/** Format: `pbkdf2$<iterations>$<saltB64>$<hashB64>`. */
+/**
+ * New hashes are argon2id via Bun.password (its own encoded format,
+ * `$argon2id$...`). Admins created on Cloudflare Workers have PBKDF2 hashes
+ * (`pbkdf2$<iterations>$<saltB64>$<hashB64>`, sized for the Workers Free CPU
+ * limit); those still verify, and `needsRehash` tells the login to replace
+ * them with argon2id.
+ */
 export async function hashPassword(password: string): Promise<string> {
-  const salt = new Uint8Array(PBKDF2_SALT_BYTES);
-  crypto.getRandomValues(salt);
-  const hash = await pbkdf2(password, salt, PBKDF2_ITERATIONS);
-  return `pbkdf2$${PBKDF2_ITERATIONS}$${toBase64(salt)}$${toBase64(hash)}`;
+  return Bun.password.hash(password, { algorithm: "argon2id" });
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  if (stored.startsWith("pbkdf2$")) return verifyLegacyPbkdf2(password, stored);
+  try {
+    return await Bun.password.verify(password, stored);
+  } catch {
+    // Unrecognized hash format.
+    return false;
+  }
+}
+
+/** Whether a stored hash predates argon2id and should be replaced. */
+export function needsRehash(stored: string): boolean {
+  return !stored.startsWith("$argon2id$");
+}
+
+async function verifyLegacyPbkdf2(password: string, stored: string): Promise<boolean> {
   const parts = stored.split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
   const iterations = Number(parts[1]);
@@ -128,7 +111,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const hashB64 = parts[3];
   if (!Number.isInteger(iterations) || iterations <= 0 || !saltB64 || !hashB64) return false;
 
-  let salt: Uint8Array;
+  let salt: Uint8Array<ArrayBuffer>;
   let expected: Uint8Array;
   try {
     salt = fromBase64(saltB64);
@@ -137,42 +120,23 @@ export async function verifyPassword(password: string, stored: string): Promise<
     return false;
   }
 
-  const actual = await pbkdf2(password, salt, iterations);
-  return timingSafeEqualBytes(actual, expected);
-}
-
-/* ------------------------------------------------------------------ */
-/* Worker secrets                                                       */
-/* ------------------------------------------------------------------ */
-
-const MIN_SECRET_LENGTH = 16;
-
-/**
- * Reads a required worker secret, refusing a missing or short one. Without
- * this an unset ENCRYPTION_KEY silently derives the AES key from the empty
- * string — SHA-256(""), a public constant — and "encrypts" every provider
- * API key with it.
- */
-function requireSecret(env: Env, name: "ENCRYPTION_KEY" | "SESSION_SECRET"): string {
-  const value: unknown = env[name];
-  if (typeof value !== "string" || value.length < MIN_SECRET_LENGTH) {
-    throw new Error(
-      `${name} is not configured: set it with \`wrangler secret put ${name}\` (at least ${MIN_SECRET_LENGTH} characters)`,
-    );
-  }
-  return value;
+  const keyMaterial = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, [
+    "deriveBits",
+  ]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, keyMaterial, 256);
+  return timingSafeEqualBytes(new Uint8Array(bits), expected);
 }
 
 /* ------------------------------------------------------------------ */
 /* Secrets at rest (provider + masking profile API keys)               */
 /* ------------------------------------------------------------------ */
 
-/** Imported once per isolate (per secret value) rather than per call — the
- *  dispatch plan decrypts a key per provider on every send. */
+/** Imported once per process (per secret value) rather than per call — the
+ *  dispatch plan decrypts a key per provider on every send. ENCRYPTION_KEY
+ *  is validated at boot (src/config.ts). */
 let aesKeyCache: { secret: string; key: Promise<CryptoKey> } | undefined;
 
-async function getAesKey(env: Env): Promise<CryptoKey> {
-  const secret = requireSecret(env, "ENCRYPTION_KEY");
+async function getAesKey(secret: string): Promise<CryptoKey> {
   if (aesKeyCache?.secret !== secret) {
     const key = crypto.subtle
       .digest("SHA-256", new TextEncoder().encode(secret))
@@ -183,18 +147,18 @@ async function getAesKey(env: Env): Promise<CryptoKey> {
 }
 
 /** Output format: `base64(iv):base64(ciphertext)`. AES-256-GCM. */
-export async function encryptSecret(env: Env, plaintext: string): Promise<string> {
-  const key = await getAesKey(env);
+export async function encryptSecret(encryptionKey: string, plaintext: string): Promise<string> {
+  const key = await getAesKey(encryptionKey);
   const iv = new Uint8Array(GCM_IV_BYTES);
   crypto.getRandomValues(iv);
   const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
   return `${toBase64(iv)}:${toBase64(new Uint8Array(ciphertext))}`;
 }
 
-export async function decryptSecret(env: Env, ciphertext: string): Promise<string> {
+export async function decryptSecret(encryptionKey: string, ciphertext: string): Promise<string> {
   const [ivB64, ctB64] = ciphertext.split(":");
   if (!ivB64 || !ctB64) throw new Error("decryptSecret: malformed ciphertext");
-  const key = await getAesKey(env);
+  const key = await getAesKey(encryptionKey);
   const plaintext = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: fromBase64(ivB64) },
     key,
@@ -207,10 +171,10 @@ export async function decryptSecret(env: Env, ciphertext: string): Promise<strin
 /* Admin sessions                                                       */
 /* ------------------------------------------------------------------ */
 
-async function getHmacKey(env: Env): Promise<CryptoKey> {
+async function getHmacKey(sessionSecret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(requireSecret(env, "SESSION_SECRET")),
+    new TextEncoder().encode(sessionSecret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
@@ -226,19 +190,19 @@ export interface SessionClaims {
 
 /** Format: `<adminId>.<version>.<exp>.<base64url(HMAC-SHA256(SESSION_SECRET, adminId.version.exp))>`. */
 export async function signSession(
-  env: Env,
+  sessionSecret: string,
   claims: SessionClaims,
   expiresAtEpochSeconds: number,
 ): Promise<string> {
   const payload = `${claims.adminId}.${claims.version}.${expiresAtEpochSeconds}`;
-  const key = await getHmacKey(env);
+  const key = await getHmacKey(sessionSecret);
   const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
   return `${payload}.${toBase64Url(new Uint8Array(signature))}`;
 }
 
 /** Verifies the HMAC (timing-safe) and expiry, returning the claims or null.
  *  The caller still checks `version` against the admin row. */
-export async function verifySession(env: Env, token: string): Promise<SessionClaims | null> {
+export async function verifySession(sessionSecret: string, token: string): Promise<SessionClaims | null> {
   const parts = token.split(".");
   if (parts.length !== 4) return null;
   const [adminIdStr, versionStr, expStr, sig] = parts;
@@ -252,7 +216,7 @@ export async function verifySession(env: Env, token: string): Promise<SessionCla
   }
   if (Math.floor(Date.now() / 1000) >= exp) return null;
 
-  const key = await getHmacKey(env);
+  const key = await getHmacKey(sessionSecret);
   const expectedSig = await crypto.subtle.sign(
     "HMAC",
     key,

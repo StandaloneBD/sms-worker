@@ -138,7 +138,7 @@ function attempt(
 /**
  * Builds the dispatch input for a list of resolved sends: "uniform" (one
  * body, one-to-many endpoint) whenever every body is identical, otherwise
- * "dynamic". Shared by the sync route and the queue consumer.
+ * "dynamic". Shared by the sync route and the Chunk runner.
  */
 export function toDispatchInput(sends: ReadonlyArray<{ to: string; body: string }>): DispatchInput {
   const first = sends[0];

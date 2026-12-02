@@ -1,9 +1,9 @@
 /**
- * Spend guards for the send routes: a per-App request rate limit (Workers
- * Rate Limiting binding SEND_LIMITER) against a runaway client, and a
- * per-App daily recipient quota (apps.daily_quota, counted in D1) that
- * bounds what a leaked key can cost. Both fail open when their backend
- * errors — ADR 0002, sending outranks record-keeping.
+ * Spend guards for the send routes: a per-App request rate limit (in
+ * memory, src/infra/rate-limit.ts) against a runaway client, and a per-App
+ * daily recipient quota (apps.daily_quota, counted in SQLite) that bounds
+ * what a leaked key can cost. The quota fails open if its write errors —
+ * ADR 0002, sending outranks record-keeping.
  */
 
 import type { Context } from "hono";
@@ -14,19 +14,7 @@ import type { AppEnv } from "../shared/types";
 import { fail } from "./validate";
 
 export const sendRateLimit = createMiddleware<AppEnv>(async (c, next) => {
-  let allowed = true;
-  try {
-    ({ success: allowed } = await c.env.SEND_LIMITER.limit({ key: `app:${c.var.app.id}` }));
-  } catch (err) {
-    console.warn(
-      JSON.stringify({
-        event: "send_rate_limit_failed",
-        appId: c.var.app.id,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-  }
-  if (!allowed) return fail(429, "rate limit exceeded; slow down");
+  if (!c.env.sendLimiter.limit(`app:${c.var.app.id}`)) return fail(429, "rate limit exceeded; slow down");
   await next();
 });
 

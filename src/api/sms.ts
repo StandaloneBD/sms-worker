@@ -1,8 +1,8 @@
 /**
  * Send/Job routes. ADR 0002 (send-before-record) governs both paths:
  * provider dispatch happens first and its result is what the caller gets
- * back; D1 history writes happen after and are best-effort, wrapped so a
- * D1 failure never turns an accepted send into a failed response.
+ * back; history writes happen after and are best-effort, wrapped so a
+ * database failure never turns an accepted send into a failed response.
  *
  * Both POST routes run behind the per-App rate limit and `Idempotency-Key`
  * support, and charge the App's daily recipient quota before sending.
@@ -10,19 +10,18 @@
 
 import { Hono, type Context } from "hono";
 import {
-  getDb,
   getJobForApp,
   getTemplate,
   insertBulkJob,
   insertMessages,
   jobs,
   listMessagesByJob,
-  markChunksStale,
+  maskingProfileExists,
   type Db,
   type NewMessageRow,
 } from "../db";
-import { buildDispatchPlan, maskingProfileExists } from "../core/plan";
-import { deleteJobObjects, encodeJobPayload, writeJobPayload } from "../core/payload";
+import { buildDispatchPlan } from "../core/plan";
+import { encodeChunks } from "../core/payload";
 import { dispatch, toDispatchInput } from "../sms/dispatch";
 import { isValidPhone } from "../sms/phone";
 import { extractTokens, resolveBody } from "../sms/template";
@@ -38,7 +37,6 @@ import {
 } from "../shared/constants";
 import type {
   AppEnv,
-  ChunkQueueMessage,
   DispatchResultItem,
   JobPayloadHeader,
   JobRecipient,
@@ -58,8 +56,6 @@ import {
 
 export const smsRoutes = new Hono<AppEnv>();
 
-/** Cloudflare Queues hard cap on messages per sendBatch() call. */
-const QUEUE_SEND_BATCH_LIMIT = 100;
 /** Masking profile labels are 1-32 characters (Admin → Apps). */
 const MAX_MASKING_LABEL_LENGTH = 32;
 const MAX_REQUIRED_TOKENS = 20;
@@ -151,7 +147,7 @@ async function loadTemplateBody(db: Db, appId: number, templateId: number | unde
  *  a typo, and would otherwise send under the global sender identity. */
 async function assertMaskingProfile(c: Context<AppEnv>, db: Db, label: string | undefined): Promise<void> {
   if (label === undefined) return;
-  if (!(await maskingProfileExists(c.env, db, c.var.app.id, label))) {
+  if (!(await maskingProfileExists(db, c.var.app.id, label))) {
     fail(400, `unknown masking profile "${label}"`);
   }
 }
@@ -173,7 +169,7 @@ smsRoutes.post(
   requestBodyLimit(MAX_SYNC_BODY_BYTES),
   idempotency(),
   async (c) => {
-    const db = getDb(c.env);
+    const db = c.env.db;
     const app = c.var.app;
 
     const raw = await readJsonBody<unknown>(c);
@@ -204,7 +200,7 @@ smsRoutes.post(
     );
     const { entries, warnings } =
       validIndexes.length > 0
-        ? await buildDispatchPlan(c.env, db, app.id, fields.maskingProfile, { maskingStrict: fields.maskingStrict })
+        ? await buildDispatchPlan(c.env, app.id, fields.maskingProfile, { maskingStrict: fields.maskingStrict })
         : { entries: [], warnings: [] };
     const dispatchResults = validIndexes.length > 0 ? await dispatch(entries, dispatchInput) : [];
 
@@ -232,72 +228,70 @@ smsRoutes.post(
     // decided (ADR 0002) — never awaited by the request itself. A sync send
     // is complete at insert time, so the jobs row is written whole here
     // rather than through the bulk-job helper.
-    c.executionCtx.waitUntil(
-      (async () => {
-        try {
-          await db.insert(jobs).values({
-            id,
-            appId: app.id,
-            kind: "sync",
-            status: failedCount > 0 ? "completed_with_errors" : "completed",
-            body: jobBody,
-            templateId: fields.templateId ?? null,
-            maskingProfile: fields.maskingProfile ?? null,
-            total: normalized.length,
-            sent: sentCount,
-            failed: failedCount,
-            chunkCount: 0,
-            chunksDone: 0,
-            completedAt: nowSeconds,
-            createdAt: nowSeconds,
-          });
+    c.env.background.run("sync_history", async () => {
+      try {
+        await db.insert(jobs).values({
+          id,
+          appId: app.id,
+          kind: "sync",
+          status: failedCount > 0 ? "completed_with_errors" : "completed",
+          body: jobBody,
+          templateId: fields.templateId ?? null,
+          maskingProfile: fields.maskingProfile ?? null,
+          total: normalized.length,
+          sent: sentCount,
+          failed: failedCount,
+          chunkCount: 0,
+          chunksDone: 0,
+          completedAt: nowSeconds,
+          createdAt: nowSeconds,
+        });
 
-          const rows: NewMessageRow[] = normalized.map((recipient, index) => {
-            const result = results[index] as DispatchResultItem;
-            return {
-              jobId: id,
-              appId: app.id,
-              recipient: recipient.to,
-              // The rendered text for template sends too: vars aren't stored,
-              // so the history row is the only record of what went out.
-              body: templateBody !== undefined || recipient.message !== undefined ? (bodies[index] ?? null) : null,
-              provider: result.provider ?? null,
-              status: result.accepted ? "sent" : "failed",
-              reason: result.reason ? truncate(result.reason, MAX_REASON_LENGTH) : null,
-              trackingId: result.trackingId ?? null,
-            };
-          });
-          await insertMessages(db, rows);
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              event: "sync_history_write_failed",
-              appId: app.id,
-              jobId: id,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        }
-      })(),
-    );
+        const rows: NewMessageRow[] = normalized.map((recipient, index) => {
+          const result = results[index] as DispatchResultItem;
+          return {
+            jobId: id,
+            appId: app.id,
+            recipient: recipient.to,
+            // The rendered text for template sends too: vars aren't stored,
+            // so the history row is the only record of what went out.
+            body: templateBody !== undefined || recipient.message !== undefined ? (bodies[index] ?? null) : null,
+            provider: result.provider ?? null,
+            status: result.accepted ? "sent" : "failed",
+            reason: result.reason ? truncate(result.reason, MAX_REASON_LENGTH) : null,
+            trackingId: result.trackingId ?? null,
+          };
+        });
+        await insertMessages(db, rows);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "sync_history_write_failed",
+            appId: app.id,
+            jobId: id,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    });
 
     return c.json({ id, results, warnings }, 200);
   },
 );
 
 /* ------------------------------------------------------------------ */
-/* POST /sms/jobs — bulk, async via queue                              */
+/* POST /sms/jobs — bulk, run by the Chunk runner                     */
 /* ------------------------------------------------------------------ */
 
 smsRoutes.post(
   "/sms/jobs",
   sendRateLimit,
   requestBodyLimit(MAX_BODY_BYTES),
-  // Jobs already require D1. Sending without a recorded retry key would let
-  // a lost response create a second Job on retry.
+  // Jobs already require the database. Sending without a recorded retry key
+  // would let a lost response create a second Job on retry.
   idempotency({ failClosed: true }),
   async (c) => {
-    const db = getDb(c.env);
+    const db = c.env.db;
     const app = c.var.app;
 
     const raw = await readJsonBody<unknown>(c);
@@ -323,7 +317,7 @@ smsRoutes.post(
     await chargeDailyQuota(c, db, normalized.length);
 
     const jobId = crypto.randomUUID();
-    // The consumer resolves each body with the same resolveBody() rule, so
+    // The Chunk runner resolves each body with the same resolveBody() rule, so
     // the header carries exactly the sources validated above: the template
     // when one is referenced, otherwise the request-level message.
     const header: JobPayloadHeader = {
@@ -342,9 +336,10 @@ smsRoutes.post(
       ...(recipient.message !== undefined ? { message: recipient.message } : {}),
       ...(recipient.vars !== undefined ? { vars: recipient.vars } : {}),
     }));
-    const { body: payload, chunks } = encodeJobPayload(header, payloadRecipients, CHUNK_SIZE);
-    await writeJobPayload(c.env, jobId, payload);
+    const chunks = encodeChunks(header, payloadRecipients, CHUNK_SIZE);
 
+    // Job, chunks and payloads in one transaction: once it commits the Job
+    // is durable and every chunk is due, so the runner picks them up.
     try {
       await insertBulkJob(
         db,
@@ -361,14 +356,9 @@ smsRoutes.post(
         chunks,
       );
     } catch (err) {
-      await deleteJobObjects(c.env, jobId).catch((delErr: unknown) => {
-        console.warn(
-          JSON.stringify({ event: "job_payload_cleanup_failed", jobId, error: String(delErr) }),
-        );
-      });
       console.error(
         JSON.stringify({
-          event: "job_d1_write_failed",
+          event: "job_write_failed",
           jobId,
           appId: app.id,
           error: err instanceof Error ? err.message : String(err),
@@ -376,33 +366,7 @@ smsRoutes.post(
       );
       return fail(503, "job could not be recorded; try again");
     }
-
-    // From here the Job is durably recorded (D1 + R2), so the request
-    // succeeds even if enqueueing fails partway: chunks already enqueued may
-    // be sending, and a 503 would invite the client to submit the whole Job
-    // again. The chunks that didn't make it are marked idle instead, and the
-    // next reaper run (cron, every 15 min) enqueues them.
-    const chunkMessages: ChunkQueueMessage[] = chunks.map((_, chunkIndex) => ({ jobId, chunkIndex, round: 0 }));
-    for (let offset = 0; offset < chunkMessages.length; offset += QUEUE_SEND_BATCH_LIMIT) {
-      const slice = chunkMessages.slice(offset, offset + QUEUE_SEND_BATCH_LIMIT);
-      try {
-        await c.env.SMS_QUEUE.sendBatch(slice.map((body) => ({ body })));
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            event: "job_enqueue_failed",
-            jobId,
-            appId: app.id,
-            fromChunk: offset,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-        await markChunksStale(db, jobId, { from: offset }).catch((markErr: unknown) => {
-          console.error(JSON.stringify({ event: "job_mark_stale_failed", jobId, error: String(markErr) }));
-        });
-        break;
-      }
-    }
+    c.env.wakeChunkRunner();
 
     return c.json({ jobId, total: normalized.length, chunkCount: chunks.length }, 202);
   },
@@ -413,14 +377,14 @@ smsRoutes.post(
 /* ------------------------------------------------------------------ */
 
 smsRoutes.get("/sms/jobs/:id", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const job = await getJobForApp(db, c.var.app.id, c.req.param("id"));
   if (!job) return fail(404, "job not found");
   return c.json(job, 200);
 });
 
 smsRoutes.get("/sms/jobs/:id/messages", async (c) => {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const id = c.req.param("id");
   const job = await getJobForApp(db, c.var.app.id, id);
   if (!job) return fail(404, "job not found");

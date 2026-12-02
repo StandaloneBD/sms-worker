@@ -1,14 +1,13 @@
-import { env } from "cloudflare:test";
 import { Hono } from "hono";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it } from "bun:test";
 import { smsRoutes } from "../src/api/sms";
-import { getDb, insertMessages } from "../src/db";
+import { insertMessages } from "../src/db";
 import { jobs } from "../src/db/schema";
 import type { AppEnv } from "../src/shared/types";
-import { resetDatabase } from "./helpers";
+import { env, resetDatabase } from "./helpers";
 
 beforeEach(resetDatabase);
-const db = getDb(env);
+const db = env.db;
 
 interface MessagesPage {
   offset: number;
@@ -22,7 +21,7 @@ async function getPage(query: string): Promise<MessagesPage> {
   app.route("/", smsRoutes);
   const res = await app.request(`/sms/jobs/job/messages?${query}`, {}, env);
   expect(res.status).toBe(200);
-  return res.json();
+  return (await res.json()) as MessagesPage;
 }
 
 async function addJob(recipients: number) {

@@ -1,6 +1,6 @@
-import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import { app } from "../src/index";
+import { env } from "./helpers";
+import { describe, expect, it } from "bun:test";
+import { app } from "../src/app";
 
 describe("CORS middleware", () => {
   it("handles OPTIONS preflight requests and allows the API's methods and headers", async () => {

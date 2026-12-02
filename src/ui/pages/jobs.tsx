@@ -3,7 +3,6 @@
 
 import type { Context } from "hono";
 import type { Child } from "hono/jsx";
-import { getDb } from "../../db";
 import { getAppById, getJob, getJobForApp, getTemplate, listJobs, listMessagesByJob } from "../../db/queries";
 import type { AppEnv } from "../../shared/types";
 import { AppHeader, ChunkProgress, Empty, Kv, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef } from "../components";
@@ -14,7 +13,7 @@ import { formatNum, formatTs, PAGE_SIZE, parseId, parseOffset, shortId } from ".
 
 export async function jobsListGet(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = id === null ? undefined : await getAppById(db, id);
   if (!app) return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
 
@@ -83,7 +82,7 @@ export async function jobsListGet(c: Context<AppEnv>): Promise<Response> {
 export async function jobDetailGet(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   const jobId = c.req.param("jobId");
-  const db = getDb(c.env);
+  const db = c.env.db;
   const [app, job] = id === null || !jobId ? [] : await Promise.all([getAppById(db, id), getJobForApp(db, id, jobId)]);
   if (!app) return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
   if (!job) return c.html(<NotFoundPage flash={readFlash(c)} what="Job" />, 404);
@@ -186,7 +185,7 @@ export async function jobDetailGet(c: Context<AppEnv>): Promise<Response> {
  *  forwards to its page under its App. */
 export async function jobRedirectGet(c: Context<AppEnv>): Promise<Response> {
   const jobId = c.req.param("id");
-  const job = jobId ? await getJob(getDb(c.env), jobId) : undefined;
+  const job = jobId ? await getJob(c.env.db, jobId) : undefined;
   if (!job) return c.html(<NotFoundPage flash={readFlash(c)} what="Job" />, 404);
   return c.redirect(jobPath(job.appId, job.id), 302);
 }

@@ -1,14 +1,13 @@
-import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it } from "bun:test";
 import { smsRoutes } from "../src/api/sms";
-import { createTemplate, getDb, updateTemplate } from "../src/db";
+import { createTemplate, updateTemplate } from "../src/db";
 import type { AppEnv } from "../src/shared/types";
-import { resetDatabase } from "./helpers";
+import { env, resetDatabase } from "./helpers";
 
 beforeEach(resetDatabase);
-const db = getDb(env);
+const db = env.db;
 
 function api() {
   const app = new Hono<AppEnv>();
@@ -20,12 +19,11 @@ function api() {
 
 it("sends only while the template has the required placeholder and every recipient a value for it", async () => {
   const template = await createTemplate(db, { appId: 1, name: "OTP", body: "Code %OTP%" });
-  const ctx = createExecutionContext();
   const send = (path: string, recipient: Record<string, unknown>) => api().request(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ templateId: template.id, requiredTemplateTokens: ["OTP"], recipients: [{ to: "01712345678", ...recipient }] }),
-  }, env, ctx);
+  }, env);
 
   expect((await send("/sms/send", { vars: { OTP: "123456" } })).status).toBe(200);
   expect((await send("/sms/send", { vars: { OTP: "" } })).status).toBe(400);
@@ -35,5 +33,4 @@ it("sends only while the template has the required placeholder and every recipie
   await updateTemplate(db, 1, template.id, { body: "Welcome!" });
   expect(await (await send("/sms/send", { vars: { OTP: "123456" } })).json())
     .toEqual({ error: `required template token "OTP" is not in the template` });
-  await waitOnExecutionContext(ctx);
 });

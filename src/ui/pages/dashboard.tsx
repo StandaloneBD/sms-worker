@@ -2,7 +2,6 @@
  *  messages live under their App (see ./app-overview, ./jobs, ./messages). */
 
 import type { Context } from "hono";
-import { getDb } from "../../db";
 import { listApps } from "../../db/queries";
 import type { AppEnv } from "../../shared/types";
 import { failureRate, formatRate, Spark, StatTile, VolumeChart } from "../charts";
@@ -20,7 +19,7 @@ const WEEK = 7;
 const lastWeek = (values: number[]) => values.slice(-WEEK).reduce((a, b) => a + b, 0);
 
 export async function dashboardGet(c: Context<AppEnv>): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const [apps, stats, volume] = await Promise.all([listApps(db), deliveryStats(db), dailyVolume(db)]);
   const flash = readFlash(c);
 

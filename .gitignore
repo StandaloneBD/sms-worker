@@ -1,4 +1,6 @@
 node_modules/
-.wrangler/
+data/
+.env
+# Local secrets from the Workers days; not used any more, kept out of git.
 .dev.vars
 dist/

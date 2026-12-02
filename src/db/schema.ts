@@ -1,12 +1,12 @@
 /**
- * Drizzle schema (SQLite / D1). Column names are snake_case in SQL,
+ * Drizzle schema (SQLite, bun:sqlite). Column names are snake_case in SQL,
  * fields are camelCase in TS — see the explicit column-name argument on
  * every column below. Timestamps are unix seconds everywhere (integer
  * columns, computed via `Math.floor(Date.now() / 1000)` by callers).
  */
 
 import { sql } from "drizzle-orm";
-import { index, int, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { foreignKey, index, int, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { PROVIDER_NAMES } from "../shared/types";
 
 /** Closed enumerations that don't have a shared/types.ts export of their own. */
@@ -35,12 +35,6 @@ export const apps = sqliteTable("apps", {
   isActive: int("is_active", { mode: "boolean" }).notNull().default(true),
   /** Max recipients per UTC day across sends and jobs; null = unlimited. */
   dailyQuota: int("daily_quota"),
-  /** When on, only callers from ip_allowlist may make write requests (sends,
-   *  jobs, template and provider changes); reads stay open. */
-  ipAllowlistEnabled: int("ip_allowlist_enabled", { mode: "boolean" }).notNull().default(false),
-  /** JSON array of IPv4/IPv6 addresses and CIDR ranges; kept while the
-   *  allowlist is switched off. */
-  ipAllowlist: text("ip_allowlist", { mode: "json" }).$type<string[]>().notNull().default([]),
   createdAt: int("created_at").notNull(),
 });
 
@@ -144,28 +138,63 @@ export const jobChunks = sqliteTable(
     completedAt: int("completed_at"),
     /** Recipients in this chunk. */
     total: int("total").notNull().default(0),
-    /** Send round, 0 = first attempt. A queue message only acts on the round
-     *  it names; each retry round is claimed before it is enqueued. */
+    /** Send round, 0 = first attempt. */
     round: int("round").notNull().default(0),
     /** JSON array of chunk-relative recipient indexes still to send in
      *  `round`; null means every recipient (round 0). */
     retryIndexes: text("retry_indexes"),
-    /** Byte range of this chunk's NDJSON line in the R2 payload; null for a
-     *  legacy single-document payload. */
-    payloadOffset: int("payload_offset"),
-    payloadLength: int("payload_length"),
-    /** Fresh per claim, so the job rollup batched with the claim only applies
-     *  when the claim itself matched (see settleChunkRound). */
-    claimToken: text("claim_token"),
-    /** Last progress: insert, round claim, or requeue. The reaper re-enqueues
-     *  pending chunks idle for longer than CHUNK_STALE_SECONDS. */
+    /** Last progress: insert, round settle, or claim. */
     updatedAt: int("updated_at").notNull().default(0),
-    /** Times the reaper re-enqueued this chunk. */
-    requeues: int("requeues").notNull().default(0),
+    /** When the current round may run (unix seconds): now for round 0, after
+     *  the round backoff for later rounds, after the infrastructure-error
+     *  backoff when a run failed. */
+    nextRunAt: int("next_run_at").notNull().default(0),
+    /** Set while the Chunk runner holds the chunk; once it passes, the chunk
+     *  is claimable again (a crashed or killed run is redelivered). */
+    leaseUntil: int("lease_until"),
+    /** Runs of the current round that ended in an infrastructure error or an
+     *  expired lease. Past CHUNK_MAX_ATTEMPTS the chunk is force-finished. */
+    attempts: int("attempts").notNull().default(0),
   },
   (t) => [
     primaryKey({ columns: [t.jobId, t.chunkIndex] }),
-    index("job_chunks_status_updated_idx").on(t.status, t.updatedAt),
+    // Partial: only pending chunks, which is all the runner ever claims.
+    index("job_chunks_due_idx")
+      .on(t.nextRunAt)
+      .where(sql`status = 'pending'`),
+  ],
+);
+
+/** One Chunk's payload (a ChunkPayload as JSON), written with its Job and
+ *  deleted when the Job finishes or is purged (ADR 0007). */
+export const jobChunkPayloads = sqliteTable(
+  "job_chunk_payloads",
+  {
+    jobId: text("job_id").notNull(),
+    chunkIndex: int("chunk_index").notNull(),
+    body: text("body").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.jobId, t.chunkIndex] }),
+    foreignKey({ columns: [t.jobId], foreignColumns: [jobs.id] }).onDelete("cascade"),
+  ],
+);
+
+/** Dispatch results of one Send Round, written right after the dispatch and
+ *  deleted once the round is settled, so running the round again replays
+ *  them instead of sending again (ADR 0005). */
+export const chunkRoundResults = sqliteTable(
+  "chunk_round_results",
+  {
+    jobId: text("job_id").notNull(),
+    chunkIndex: int("chunk_index").notNull(),
+    round: int("round").notNull(),
+    /** JSON array of DispatchResultItem. */
+    body: text("body").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.jobId, t.chunkIndex, t.round] }),
+    foreignKey({ columns: [t.jobId], foreignColumns: [jobs.id] }).onDelete("cascade"),
   ],
 );
 
@@ -184,8 +213,7 @@ export const messages = sqliteTable(
     trackingId: text("tracking_id"),
     createdAt: int("created_at").notNull(),
   },
-  // Messages are the highest-volume write (one row per recipient), and D1
-  // bills every index entry an insert adds as another row written, so each
+  // Messages are the highest-volume write (one row per recipient), so each
   // index here is paid for on every recipient. Nothing indexes created_at
   // alone: retention purges messages through their jobs, and the stats read
   // the jobs rollup instead.

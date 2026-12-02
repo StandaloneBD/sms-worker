@@ -43,6 +43,20 @@
       "when": 1792678410339,
       "tag": "0005_app_ip_allowlist",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1794959013280,
+      "tag": "0006_bun_runner_and_payloads",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796238674236,
+      "tag": "0007_drop_ip_allowlist",
+      "breakpoints": true
     }
   ]
 }

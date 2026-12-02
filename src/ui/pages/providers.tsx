@@ -1,9 +1,7 @@
 /** GET/POST /providers — global (worker-wide) provider defaults. */
 
 import type { Context } from "hono";
-import { getDb } from "../../db";
 import { upsertGlobalProviders } from "../../db/queries";
-import { invalidateAllAppConfigs } from "../../core/plan";
 import { encryptSecret } from "../../shared/crypto";
 import { PROVIDER_NAMES } from "../../shared/types";
 import type { AppEnv, ProviderName } from "../../shared/types";
@@ -25,7 +23,7 @@ import {
 import { formChecked, formStr, formatTs, parseIntOr, providerCredentialError } from "../util";
 
 export async function providersGet(c: Context<AppEnv>): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   // Listed in priority order, which is the order sends try them in.
   const rows = (await getGlobalProviderRows(db)).sort((a, b) => a.priority - b.priority);
   const flash = readFlash(c);
@@ -36,7 +34,7 @@ export async function providersGet(c: Context<AppEnv>): Promise<Response> {
       <PageHeader
         eyebrow="PROVIDERS"
         title="Global providers"
-        sub="Defaults for apps without their own provider plan. Credentials are stored encrypted in D1; changes take effect immediately."
+        sub="Defaults for apps without their own provider plan. Credentials are stored encrypted; changes take effect immediately."
       />
       <Panel flush>
         <form method="post" action={adminPath("/providers")}>
@@ -131,7 +129,7 @@ export async function providersGet(c: Context<AppEnv>): Promise<Response> {
 }
 
 export async function providersPost(c: Context<AppEnv>): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const body = await c.req.parseBody();
 
   const parsed: {
@@ -166,7 +164,7 @@ export async function providersPost(c: Context<AppEnv>): Promise<Response> {
       );
     }
 
-    const apiKeyEnc = clearApiKey ? null : apiKeyRaw ? await encryptSecret(c.env, apiKeyRaw) : undefined;
+    const apiKeyEnc = clearApiKey ? null : apiKeyRaw ? await encryptSecret(c.env.config.encryptionKey, apiKeyRaw) : undefined;
 
     parsed.push({
       provider,
@@ -179,8 +177,7 @@ export async function providersPost(c: Context<AppEnv>): Promise<Response> {
     });
   }
 
+  // Dispatch reads provider settings on every send, so the next one uses these.
   await upsertGlobalProviders(db, parsed);
-
-  await invalidateAllAppConfigs(c.env);
   return redirectFlash(c, adminPath("/providers"), "Providers saved.");
 }

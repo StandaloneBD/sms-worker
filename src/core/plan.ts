@@ -1,26 +1,27 @@
 /**
  * Dispatch-plan building: which providers, in what order, with which
- * credentials. Shared by the sync send path and the queue consumer.
+ * credentials. Shared by the sync send path and the Chunk runner.
  *
  * Credential resolution per provider (CONTEXT.md "Masking Profile"):
- *   masking profile (app-owned, D1, api key AES-GCM encrypted)
- *     → global provider settings (D1, api key AES-GCM encrypted).
+ *   masking profile (app-owned, api key AES-GCM encrypted)
+ *     → global provider settings (api key AES-GCM encrypted).
  *
- * App config is KV-cached (ADR 0002: the cache is an availability shield —
- * a warm cache lets sends proceed through a D1 outage). D1 stays the source
- * of truth; admin/API mutations call `invalidateAppConfig`.
+ * Read from SQLite on every dispatch: a local read costs microseconds, and
+ * admin changes apply to the very next send (ADR 0007). Only decrypted API
+ * keys are cached, by ciphertext, which changes whenever a key does.
  */
 
 import type { Db } from "../db/queries";
-import { getAppProviderPlan, getGlobalProviders, listMaskingProfiles } from "../db/queries";
+import { getAppProviderOverrides, getGlobalProviders, listMaskingProfiles, resolveProviderPlan } from "../db/queries";
+import type { Services } from "../services";
 import { decryptSecret } from "../shared/crypto";
-import { KV_APP_CONFIG_PREFIX, KV_TTL_SECONDS, kvAppConfig } from "../shared/constants";
+import { errorMessage, log } from "../shared/log";
 import type { DispatchPlanEntry, ProviderName } from "../shared/types";
 import { BulkSmsBd } from "../sms/bulksmsbd";
 import { MimSms } from "../sms/mimsms";
 import { FakeSms } from "../sms/fake";
 
-interface CachedProfile {
+interface ProfileConfig {
   provider: ProviderName;
   label: string;
   senderId: string | null;
@@ -29,7 +30,7 @@ interface CachedProfile {
   apiKeyEnc: string | null;
 }
 
-interface CachedGlobal {
+interface GlobalConfig {
   senderId: string | null;
   senderName: string | null;
   username: string | null;
@@ -39,23 +40,16 @@ interface CachedGlobal {
 export interface AppDispatchConfig {
   plan: { provider: ProviderName; priority: number }[];
   /** Global provider defaults from provider_settings (ciphertext only; decrypted at use). */
-  globals: Partial<Record<ProviderName, CachedGlobal>>;
-  profiles: CachedProfile[];
+  globals: Partial<Record<ProviderName, GlobalConfig>>;
+  profiles: ProfileConfig[];
 }
 
-export async function loadAppConfig(env: Env, db: Db, appId: number): Promise<AppDispatchConfig> {
-  const key = kvAppConfig(appId);
-  const cached = await env.CACHE.get<AppDispatchConfig>(key, "json").catch(() => null);
-  if (cached) return cached;
+export async function loadAppConfig(db: Db, appId: number): Promise<AppDispatchConfig> {
+  const globalRows = await getGlobalProviders(db);
+  const profiles = await listMaskingProfiles(db, appId);
 
-  const [plan, globalRows, profiles] = await Promise.all([
-    getAppProviderPlan(db, appId),
-    getGlobalProviders(db),
-    listMaskingProfiles(db, appId),
-  ]);
-
-  const config: AppDispatchConfig = {
-    plan,
+  return {
+    plan: resolveProviderPlan(await getAppProviderOverrides(db, appId), globalRows),
     globals: Object.fromEntries(
       globalRows.map((g) => [
         g.provider,
@@ -71,42 +65,6 @@ export async function loadAppConfig(env: Env, db: Db, appId: number): Promise<Ap
       apiKeyEnc: p.apiKeyEnc,
     })),
   };
-
-  // Cache write is best-effort: a KV failure must never fail a send.
-  await env.CACHE.put(key, JSON.stringify(config), { expirationTtl: KV_TTL_SECONDS }).catch(
-    (err: unknown) => {
-      console.warn(JSON.stringify({ event: "app_config_cache_put_failed", appId, error: String(err) }));
-    },
-  );
-  return config;
-}
-
-export async function invalidateAppConfig(env: Env, appId: number): Promise<void> {
-  await env.CACHE.delete(kvAppConfig(appId)).catch((err: unknown) => {
-    console.warn(JSON.stringify({ event: "app_config_cache_delete_failed", appId, error: String(err) }));
-  });
-}
-
-/**
- * Clears every cached app config. Called on global provider save — a save
- * changes credentials/sender identity every app's plan may inherit, and the
- * per-app cache has no way to know which apps that affects, so every entry
- * is dropped. Fires only on an explicit admin action and the app count is
- * tiny, so the ADR 0002 cost (one cold refill per app on next send) is
- * acceptable here. Best-effort: must never throw.
- */
-export async function invalidateAllAppConfigs(env: Env): Promise<void> {
-  try {
-    let cursor: string | undefined;
-    for (;;) {
-      const list = await env.CACHE.list({ prefix: KV_APP_CONFIG_PREFIX, cursor });
-      await Promise.all(list.keys.map((k) => env.CACHE.delete(k.name)));
-      if (list.list_complete) break;
-      cursor = list.cursor;
-    }
-  } catch (err) {
-    console.warn(JSON.stringify({ event: "app_config_cache_clear_failed", error: String(err) }));
-  }
 }
 
 export interface BuiltPlan {
@@ -115,25 +73,33 @@ export interface BuiltPlan {
   warnings: string[];
 }
 
-/** Whether the App has a masking profile with this label (for any provider).
- *  Reads the same cached config dispatch uses. */
-export async function maskingProfileExists(env: Env, db: Db, appId: number, label: string): Promise<boolean> {
-  const config = await loadAppConfig(env, db, appId);
-  return config.profiles.some((profile) => profile.label === label);
+/** Decrypted provider keys by ciphertext. A changed key is a new ciphertext
+ *  (fresh IV), so entries never go stale; old ones are only dead weight,
+ *  bounded by clearing the map when it grows past a few hundred. */
+const decrypted = new Map<string, string>();
+
+async function decryptCached(encryptionKey: string, ciphertext: string): Promise<string> {
+  const cacheKey = `${encryptionKey}\u0000${ciphertext}`;
+  let plain = decrypted.get(cacheKey);
+  if (plain === undefined) {
+    plain = await decryptSecret(encryptionKey, ciphertext);
+    if (decrypted.size >= 256) decrypted.clear();
+    decrypted.set(cacheKey, plain);
+  }
+  return plain;
 }
 
 export async function buildDispatchPlan(
-  env: Env,
-  db: Db,
+  env: Pick<Services, "config" | "db">,
   appId: number,
   maskingLabel?: string,
   opts: { maskingStrict?: boolean } = {},
 ): Promise<BuiltPlan> {
-  if (env.FAKE_SMS === "true") {
+  if (env.config.fakeSms) {
     return { entries: [{ provider: new FakeSms() }], warnings: [] };
   }
 
-  const config = await loadAppConfig(env, db, appId);
+  const config = await loadAppConfig(env.db, appId);
   const warnings: string[] = [];
   const entries: DispatchPlanEntry[] = [];
   let maskingMatched = false;
@@ -152,13 +118,13 @@ export async function buildDispatchPlan(
     const global = config.globals[item.provider];
 
     // Credentials resolve masking profile → global provider settings, both
-    // D1-backed; there is no worker-secret fallback. A provider without
+    // stored in the database; there is no environment-variable fallback. A provider without
     // usable credentials (missing, or failing to decrypt) is omitted from
     // the chain rather than failing the whole dispatch — the warning is
     // additive, callers treat warnings as non-fatal.
     try {
       const apiKeyEnc = profile?.apiKeyEnc ?? global?.apiKeyEnc;
-      const apiKey = apiKeyEnc ? await decryptSecret(env, apiKeyEnc) : undefined;
+      const apiKey = apiKeyEnc ? await decryptCached(env.config.encryptionKey, apiKeyEnc) : undefined;
       if (!apiKey) {
         warnings.push(`${item.provider} omitted: no API key configured (Admin → Providers)`);
         continue;
@@ -182,14 +148,7 @@ export async function buildDispatchPlan(
       }
     } catch (err) {
       // Details go to the log only: warnings reach API clients.
-      console.error(
-        JSON.stringify({
-          event: "provider_credentials_invalid",
-          provider: item.provider,
-          appId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      log("error", "provider_credentials_invalid", { provider: item.provider, appId, error: errorMessage(err) });
       warnings.push(`${item.provider} omitted: credentials could not be loaded`);
     }
   }

@@ -1,6 +1,7 @@
 # 0003: Auth reads are D1-first, KV-fallback
 
-Status: accepted (2026-08-31)
+Status: accepted (2026-08-31); superseded by ADR 0007 (Bun migration,
+2026-11-18): no KV, no fallback; auth reads SQLite on every request
 
 Note: ADR 0001 and 0002 exist in this repo only as inline code comments
 (`src/shared/types.ts`, `src/shared/constants.ts`, `src/core/plan.ts`,

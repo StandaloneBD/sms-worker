@@ -3,6 +3,8 @@
  * these types, so changes here ripple everywhere — extend, don't reshape.
  */
 
+import type { RequestEnv } from "../services";
+
 export const PROVIDER_NAMES = ["bulksmsbd", "mimsms"] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
 
@@ -36,7 +38,7 @@ export interface SmsDynamicMessage {
 
 /**
  * Credentials a provider adapter dispatches with. Resolved per request:
- * masking profile (app-owned, D1) → global provider settings (D1, encrypted).
+ * masking profile (app-owned) → global provider settings (both encrypted at rest).
  */
 export interface ProviderCredentials {
   apiKey: string;
@@ -77,15 +79,6 @@ export type DispatchInput =
   | { kind: "uniform"; message: string; recipients: string[] }
   | { kind: "dynamic"; messages: SmsDynamicMessage[] };
 
-/** Queue message — payload itself lives in R2 (ADR 0001). `round` names the
- *  send round it acts on; messages enqueued before send rounds existed
- *  carry none, which means round 0. */
-export interface ChunkQueueMessage {
-  jobId: string;
-  chunkIndex: number;
-  round?: number;
-}
-
 /** One recipient inside a job payload / send request. */
 export interface JobRecipient {
   to: string;
@@ -103,7 +96,8 @@ export interface JobPayloadHeader {
    *  when no template is referenced. */
   message?: string;
   templateId?: number;
-  /** Pre-fetched template body so the consumer never depends on D1 for it. */
+  /** Template body as it was when the Job was accepted, so later edits or
+   *  deletes never change an in-flight Job. */
   templateBody?: string;
   /** Masking profile label; resolved per provider at dispatch time. */
   maskingProfile?: string;
@@ -111,17 +105,10 @@ export interface JobPayloadHeader {
   maskingStrict?: boolean;
 }
 
-/** One line of jobs/{jobId}/payload.ndjson in R2 — a self-contained chunk,
- *  read with a ranged GET (ADR 0005). */
+/** One Chunk's payload as stored in job_chunk_payloads: self-contained, so
+ *  running a round reads only its own row (ADR 0005, 0007). */
 export interface ChunkPayload extends JobPayloadHeader {
   chunkIndex: number;
-  recipients: JobRecipient[];
-}
-
-/** The single JSON document jobs/{jobId}.json that Jobs created before
- *  NDJSON payloads used; read only for their chunks. */
-export interface LegacyJobPayload extends JobPayloadHeader {
-  chunkSize: number;
   recipients: JobRecipient[];
 }
 
@@ -133,22 +120,18 @@ export type JobStatus =
   | "completed_with_errors"
   | "failed";
 
-/** App identity attached to authenticated API requests (KV-cached). */
+/** App identity attached to authenticated API requests. */
 export interface AuthedApp {
   id: number;
   name: string;
   isActive: boolean;
-  /** Max recipients per UTC day; null/absent = unlimited. Absent on cache
-   *  entries written before quotas existed. */
+  /** Max recipients per UTC day; null/absent = unlimited. */
   dailyQuota?: number | null;
-  /** Addresses/ranges allowed to make write requests; absent = the IP
-   *  Allowlist is off and any address may. */
-  ipAllowlist?: string[];
 }
 
 /** Hono context bindings shared by all routes. */
 export type AppEnv = {
-  Bindings: Env;
+  Bindings: RequestEnv;
   Variables: {
     app: AuthedApp;
     adminId: number;

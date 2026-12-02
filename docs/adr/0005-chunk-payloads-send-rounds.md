@@ -1,6 +1,13 @@
 # 0005: Chunk-addressable payloads, send rounds, and round checkpoints
 
-Status: accepted (2026-10-20)
+Status: accepted (2026-10-20); amended by ADR 0007 (Bun migration,
+2026-11-18). Failure kinds, Send Rounds, checkpoint replay and settling stay as
+written. Payloads and checkpoints move from R2 to SQLite tables (no byte
+ranges, no legacy JSON path). Queue messages, the DLQ and the Reaper's
+re-enqueue become a lease-based runner: a Chunk is due in its round at
+`next_run_at`, and an expired lease redelivers it. Only the run holding the
+current lease may settle or release a chunk, and force-finish degrades to
+counts from the chunk row when stored data can't be parsed.
 
 ## Context
 

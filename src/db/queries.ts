@@ -1,16 +1,15 @@
 /**
- * Typed query helpers. Every function takes the drizzle db instance
- * returned by `getDb(env)` as its first argument (see ./index.ts).
+ * Typed query helpers. Every function takes the drizzle db (`c.env.db`, see
+ * src/db/client.ts) as its first argument.
  *
- * Batched inserts respect D1's 100-bound-params-per-statement hard limit —
- * see HISTORY_INSERT_ROWS in shared/constants and the local per-row-width
- * constants below.
+ * bun:sqlite is synchronous: statements that must apply together run in one
+ * `db.transaction()` whose callback is synchronous (`.run()` / `.all()`),
+ * and nothing else can interleave with it.
  */
 
-import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
-import type { BatchItem } from "drizzle-orm/batch";
-import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { HISTORY_INSERT_ROWS } from "../shared/constants";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
+import { nowSeconds as now } from "../shared/log";
 import type { JobStatus, ProviderName } from "../shared/types";
 import {
   admins,
@@ -18,6 +17,7 @@ import {
   appUsage,
   apps,
   idempotencyKeys,
+  jobChunkPayloads,
   jobChunks,
   jobs,
   maskingProfiles,
@@ -27,56 +27,43 @@ import {
 } from "./schema";
 import * as schema from "./schema";
 
-export type Db = DrizzleD1Database<typeof schema>;
+export type Db = BunSQLiteDatabase<typeof schema>;
 
-const now = (): number => Math.floor(Date.now() / 1000);
+/** A statement prepared once per database and reused: drizzle otherwise
+ *  rebuilds the SQL and re-prepares it on every call. For hot paths. */
+function prepared<T>(build: (db: Db) => T): (db: Db) => T {
+  const cache = new WeakMap<Db, T>();
+  return (db) => {
+    let statement = cache.get(db);
+    if (statement === undefined) cache.set(db, (statement = build(db)));
+    return statement;
+  };
+}
 
-/** D1/SQLite reports a unique-index violation as a plain Error naming the
+/** SQLite reports a unique-index violation as an error naming the
  *  constraint, but drizzle wraps it in a DrizzleQueryError whose own message
- *  is just "Failed query: ..." — the SQLite text lives on the `cause` chain,
+ *  is just "Failed query: ..." — the SQLite error lives on the `cause` chain,
  *  so walk it. */
 export function isUniqueConstraintError(err: unknown): boolean {
   for (let e: unknown = err; e instanceof Error; e = e.cause) {
     // Drizzle's outer message includes SQL/parameters: an app named "Unique"
-    // must not turn an unrelated D1 error into an apparent name conflict.
-    if (/^(?:D1_ERROR:s*)?UNIQUE constraint failed:/i.test(e.message)) return true;
+    // must not turn an unrelated error into an apparent name conflict.
+    if ((e as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE") return true;
+    if (/^UNIQUE constraint failed:/i.test(e.message)) return true;
   }
   return false;
+}
+
+/** Rows a write statement changed. drizzle types bun:sqlite run results as
+ *  void, but at runtime they are bun:sqlite's `Changes`. */
+export function changes(result: unknown): number {
+  return (result as { changes: number }).changes;
 }
 
 function firstOrThrow<T>(rows: T[], what: string): T {
   const row = rows[0];
   if (!row) throw new Error(`${what}: expected a row, got none`);
   return row;
-}
-
-function chunkArray<T>(items: readonly T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    out.push(items.slice(i, i + size));
-  }
-  return out;
-}
-
-/**
- * Runs a non-empty list of batch statements through db.batch(), splitting
- * into multiple sequential batch calls of at most `maxStatements` each so a
- * single call never grows unbounded.
- */
-async function runBatched<T extends BatchItem<"sqlite">>(
-  db: Db,
-  statements: readonly T[],
-  maxStatements: number,
-): Promise<void> {
-  const groups = chunkArray(statements, maxStatements);
-  for (const group of groups) {
-    const [first, ...rest] = group;
-    if (!first) continue;
-    // `first` is narrowed to T here, so `[first, ...rest]` is naturally the
-    // non-empty tuple db.batch requires — no unsafe cast needed. Batches run
-    // sequentially (not Promise.all) since each is an independent D1 call.
-    await db.batch([first, ...rest]);
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -94,9 +81,13 @@ export async function createApp(
   return firstOrThrow(rows, "createApp");
 }
 
+const appByKeyHash = prepared((db) =>
+  db.select().from(apps).where(eq(apps.keyHash, sql.placeholder("keyHash"))).limit(1).prepare(),
+);
+
+/** Auth's one read per API request. */
 export async function getAppByKeyHash(db: Db, keyHash: string) {
-  const rows = await db.select().from(apps).where(eq(apps.keyHash, keyHash)).limit(1);
-  return rows[0];
+  return appByKeyHash(db).get({ keyHash });
 }
 
 export async function getAppById(db: Db, id: number) {
@@ -110,7 +101,7 @@ export async function listApps(db: Db) {
 
 export async function setAppActive(db: Db, id: number, active: boolean): Promise<boolean> {
   const result = await db.update(apps).set({ isActive: active }).where(eq(apps.id, id));
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 export async function rotateAppKey(
@@ -120,15 +111,19 @@ export async function rotateAppKey(
   keyPrefix: string,
 ): Promise<boolean> {
   const result = await db.update(apps).set({ keyHash, keyPrefix }).where(eq(apps.id, id));
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 /* ------------------------------------------------------------------ */
 /* Providers                                                           */
 /* ------------------------------------------------------------------ */
 
+const globalProviders = prepared((db) =>
+  db.select().from(providerSettings).orderBy(asc(providerSettings.priority)).prepare(),
+);
+
 export async function getGlobalProviders(db: Db) {
-  return db.select().from(providerSettings).orderBy(asc(providerSettings.priority));
+  return globalProviders(db).all();
 }
 
 export interface GlobalProviderInput {
@@ -142,7 +137,7 @@ export interface GlobalProviderInput {
   apiKeyEnc?: string | null;
 }
 
-function globalProviderStatement(db: Db, input: GlobalProviderInput) {
+function globalProviderStatement(db: Pick<Db, "insert">, input: GlobalProviderInput) {
   const ts = now();
   return db
     .insert(providerSettings)
@@ -176,10 +171,11 @@ export async function upsertGlobalProvider(db: Db, input: GlobalProviderInput) {
   return firstOrThrow(rows, "upsertGlobalProvider");
 }
 
-/** Saves every provider row in one batch, so a failure can't half-apply. */
+/** Saves every provider row in one transaction, so a failure can't half-apply. */
 export async function upsertGlobalProviders(db: Db, inputs: GlobalProviderInput[]): Promise<void> {
-  const [first, ...rest] = inputs.map((input) => globalProviderStatement(db, input));
-  if (first) await db.batch([first, ...rest]);
+  db.transaction((tx) => {
+    for (const input of inputs) globalProviderStatement(tx, input).run();
+  });
 }
 
 /**
@@ -192,21 +188,22 @@ export async function upsertGlobalProviders(db: Db, inputs: GlobalProviderInput[
  * admin disabled globally is never in any App's plan, whatever the App's
  * own rows say.
  */
-export async function getAppProviderPlan(
-  db: Db,
-  appId: number,
-): Promise<{ provider: ProviderName; priority: number }[]> {
-  const [overrides, globals] = await Promise.all([
-    db
-      .select({ provider: appProviders.provider, priority: appProviders.priority, enabled: appProviders.enabled })
-      .from(appProviders)
-      .where(eq(appProviders.appId, appId)),
-    db
-      .select({ provider: providerSettings.provider, priority: providerSettings.priority, enabled: providerSettings.enabled })
-      .from(providerSettings)
-      .orderBy(asc(providerSettings.priority)),
-  ]);
+export type ProviderPlan = { provider: ProviderName; priority: number }[];
 
+const appProviderOverrides = prepared((db) =>
+  db
+    .select({ provider: appProviders.provider, priority: appProviders.priority, enabled: appProviders.enabled })
+    .from(appProviders)
+    .where(eq(appProviders.appId, sql.placeholder("appId")))
+    .prepare(),
+);
+
+/** The plan from an App's own rows (if any) and the global rows, sorted by
+ *  priority: see getAppProviderPlan. */
+export function resolveProviderPlan(
+  overrides: readonly { provider: ProviderName; priority: number; enabled: boolean }[],
+  globals: readonly { provider: ProviderName; priority: number; enabled: boolean }[],
+): ProviderPlan {
   const globallyEnabled = new Set(globals.filter((row) => row.enabled).map((row) => row.provider));
   const rows = overrides.length > 0 ? [...overrides].sort((a, b) => a.priority - b.priority) : globals;
   return rows
@@ -214,36 +211,30 @@ export async function getAppProviderPlan(
     .map((row) => ({ provider: row.provider, priority: row.priority }));
 }
 
-export async function upsertAppProvider(
-  db: Db,
-  input: { appId: number; provider: ProviderName; enabled: boolean; priority: number },
-) {
-  const rows = await db
-    .insert(appProviders)
-    .values(input)
-    .onConflictDoUpdate({
-      target: [appProviders.appId, appProviders.provider],
-      set: { enabled: input.enabled, priority: input.priority },
-    })
-    .returning();
-  return firstOrThrow(rows, "upsertAppProvider");
+export async function getAppProviderOverrides(db: Db, appId: number) {
+  return appProviderOverrides(db).all({ appId });
 }
 
-/** Saves an App's whole provider plan in one batch. */
+export async function getAppProviderPlan(db: Db, appId: number): Promise<ProviderPlan> {
+  return resolveProviderPlan(await getAppProviderOverrides(db, appId), await getGlobalProviders(db));
+}
+
+/** Saves an App's whole provider plan in one transaction. */
 export async function upsertAppProviders(
   db: Db,
   inputs: { appId: number; provider: ProviderName; enabled: boolean; priority: number }[],
 ): Promise<void> {
-  const [first, ...rest] = inputs.map((input) =>
-    db
-      .insert(appProviders)
-      .values(input)
-      .onConflictDoUpdate({
-        target: [appProviders.appId, appProviders.provider],
-        set: { enabled: input.enabled, priority: input.priority },
-      }),
-  );
-  if (first) await db.batch([first, ...rest]);
+  db.transaction((tx) => {
+    for (const input of inputs) {
+      tx.insert(appProviders)
+        .values(input)
+        .onConflictDoUpdate({
+          target: [appProviders.appId, appProviders.provider],
+          set: { enabled: input.enabled, priority: input.priority },
+        })
+        .run();
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -258,12 +249,18 @@ export async function listMaskingProfiles(db: Db, appId: number) {
     .orderBy(asc(maskingProfiles.provider), asc(maskingProfiles.label));
 }
 
-export async function getMaskingProfiles(db: Db, appId: number, label: string) {
-  return db
-    .select()
+const maskingLabel = prepared((db) =>
+  db
+    .select({ id: maskingProfiles.id })
     .from(maskingProfiles)
-    .where(and(eq(maskingProfiles.appId, appId), eq(maskingProfiles.label, label)))
-    .orderBy(asc(maskingProfiles.provider));
+    .where(and(eq(maskingProfiles.appId, sql.placeholder("appId")), eq(maskingProfiles.label, sql.placeholder("label"))))
+    .limit(1)
+    .prepare(),
+);
+
+/** Whether the App has a masking profile with this label (for any provider). */
+export async function maskingProfileExists(db: Db, appId: number, label: string): Promise<boolean> {
+  return maskingLabel(db).get({ appId, label }) !== undefined;
 }
 
 export async function createMaskingProfile(
@@ -298,7 +295,7 @@ export async function deleteMaskingProfile(db: Db, appId: number, id: number): P
   const result = await db
     .delete(maskingProfiles)
     .where(and(eq(maskingProfiles.appId, appId), eq(maskingProfiles.id, id)));
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -330,7 +327,7 @@ export async function updateTemplate(
 
 export async function deleteTemplate(db: Db, appId: number, id: number): Promise<boolean> {
   const result = await db.delete(templates).where(and(eq(templates.appId, appId), eq(templates.id, id)));
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 export async function getTemplate(db: Db, appId: number, id: number) {
@@ -355,61 +352,43 @@ export type NewJobInput = Omit<
   "createdAt" | "sent" | "failed" | "chunksDone" | "completedAt" | "error"
 >;
 
-const MAX_STATEMENTS_PER_BATCH = 20;
-
-/** One chunk's row data at Job creation: its recipient count and the byte
- *  range of its line in the R2 payload. */
+/** One chunk at Job creation: its recipient count and its payload (a
+ *  ChunkPayload as JSON). */
 export interface NewChunk {
   total: number;
-  offset: number;
-  length: number;
+  payload: string;
 }
 
+/** Rows per multi-row INSERT for chunk rows and payloads. */
+const CHUNK_INSERT_ROWS = 100;
+
 /**
- * Inserts a bulk Job row and all its chunk rows atomically (one db.batch),
- * so a failure can't leave a 'queued' Job without chunks that nothing would
- * ever finish. The chunk rows go in as ONE statement expanding a JSON array
- * server-side with json_each: a multi-row VALUES insert would hit D1's
- * 100-bound-parameter cap within a handful of rows, because drizzle binds
- * every column default as a parameter too.
+ * Inserts a bulk Job, its chunk rows and their payloads in one transaction,
+ * so a failure can't leave a 'queued' Job without chunks (that nothing would
+ * ever finish) or a chunk without its payload. Every chunk is due now.
  */
 export async function insertBulkJob(db: Db, job: NewJobInput, chunks: readonly NewChunk[]): Promise<void> {
   const ts = now();
-  const rows = JSON.stringify(chunks.map((chunk) => [chunk.total, chunk.offset, chunk.length]));
-  await db.batch([
-    db.insert(jobs).values({ ...job, chunkCount: chunks.length, createdAt: ts }),
-    // INSERT ... SELECT lists every job_chunks column in schema order, so
-    // the SELECT yields them in that order too: job_id, chunk_index, status,
-    // sent, failed, completed_at, total, round, retry_indexes,
-    // payload_offset, payload_length, claim_token, updated_at, requeues.
-    db.insert(jobChunks).select(sql`
-      SELECT ${job.id}, CAST(key AS INTEGER), 'pending', 0, 0, NULL,
-             json_extract(value, '$[0]'), 0, NULL,
-             json_extract(value, '$[1]'), json_extract(value, '$[2]'), NULL, ${ts}, 0
-      FROM json_each(${rows})
-    `),
-  ]);
-}
-
-/** Marks a Job's pending chunks in [from, to] (to defaults to the last chunk)
- *  as long idle, so the next reaper run enqueues them — used when
- *  enqueueing them failed. */
-export async function markChunksStale(
-  db: Db,
-  jobId: string,
-  range: { from: number; to?: number },
-): Promise<void> {
-  await db
-    .update(jobChunks)
-    .set({ updatedAt: 0 })
-    .where(
-      and(
-        eq(jobChunks.jobId, jobId),
-        gte(jobChunks.chunkIndex, range.from),
-        range.to === undefined ? undefined : lte(jobChunks.chunkIndex, range.to),
-        eq(jobChunks.status, "pending"),
-      ),
-    );
+  db.transaction((tx) => {
+    tx.insert(jobs).values({ ...job, chunkCount: chunks.length, createdAt: ts }).run();
+    for (let start = 0; start < chunks.length; start += CHUNK_INSERT_ROWS) {
+      const slice = chunks.slice(start, start + CHUNK_INSERT_ROWS);
+      tx.insert(jobChunks)
+        .values(
+          slice.map((chunk, i) => ({
+            jobId: job.id,
+            chunkIndex: start + i,
+            total: chunk.total,
+            updatedAt: ts,
+            nextRunAt: ts,
+          })),
+        )
+        .run();
+      tx.insert(jobChunkPayloads)
+        .values(slice.map((chunk, i) => ({ jobId: job.id, chunkIndex: start + i, body: chunk.payload })))
+        .run();
+    }
+  });
 }
 
 export async function getJob(db: Db, id: string) {
@@ -441,33 +420,37 @@ export async function listJobs(db: Db, opts: { appId?: number; limit: number; of
 /* Chunk processing                                                     */
 /* ------------------------------------------------------------------ */
 
-/** Pre-send skip check: a redelivered chunk that is no longer 'pending' was
- *  already handled and must be acked without dispatching. */
+/** Pre-send skip check: a chunk that is no longer 'pending', or no longer in
+ *  the round that was claimed, was already handled. */
+const jobChunk = prepared((db) =>
+  db
+    .select()
+    .from(jobChunks)
+    .where(and(eq(jobChunks.jobId, sql.placeholder("jobId")), eq(jobChunks.chunkIndex, sql.placeholder("chunkIndex"))))
+    .prepare(),
+);
+
 export async function getJobChunk(db: Db, jobId: string, chunkIndex: number) {
-  return db.query.jobChunks.findFirst({
-    where: and(eq(jobChunks.jobId, jobId), eq(jobChunks.chunkIndex, chunkIndex)),
-  });
+  return jobChunk(db).get({ jobId, chunkIndex });
 }
 
 /**
  * Settles one send round of a chunk: the at-least-once idempotency gate and
- * the job counter rollup in ONE atomic db.batch (D1 batches commit or roll
- * back as a unit), called AFTER the round's dispatch — claiming first would
- * turn a crash mid-send into silent message loss, and ADR 0002 prefers
- * duplicates over loss.
+ * the job counter rollup in ONE transaction, called AFTER the round's
+ * dispatch — claiming first would turn a crash mid-send into silent message
+ * loss, and ADR 0002 prefers duplicates over loss.
  *
- * Statement 1 claims the chunk, matching only while it is still 'pending' in
- * `round`: it adds this round's settled counts and either finishes the chunk
- * ('done') or, when `retryIndexes` is non-empty, advances it to the next
- * round with those recipients still to send. It stamps a fresh claim token.
- * Statement 2 increments the parent job's counters, guarded on that token so
- * it applies exactly when statement 1 matched, and moves its status
- * (queued → running, or to its terminal status when this was the last chunk
- * to finish). Increments, not aggregates recomputed over every chunk: each
- * call touches O(1) rows however many chunks the job has.
+ * The claim matches only while the chunk is still 'pending' in `round`: it
+ * adds this round's settled counts and either finishes the chunk ('done') or,
+ * when `retryIndexes` is non-empty, advances it to the next round with those
+ * recipients still to send, due at `nextRunAt`. Either way the lease and the
+ * attempt count are cleared. Only when the claim matched does the parent
+ * job's rollup apply: counters incremented (O(1) rows however many chunks
+ * the job has), status moved queued → running, or to its terminal status
+ * when this was the last chunk to finish.
  *
- * `claimed` is false when a concurrent/redelivered handling already settled
- * this round — the caller then skips history writes (the winner wrote them).
+ * `claimed` is false when another run already settled this round — the
+ * caller then skips history writes (the winner wrote them).
  * `jobFinished` is true when this call moved the job to a terminal status.
  */
 export async function settleChunkRound(
@@ -479,16 +462,20 @@ export async function settleChunkRound(
     sent: number;
     failed: number;
     retryIndexes: readonly number[];
+    /** When the next round may run; ignored when the chunk finishes. */
+    nextRunAt?: number;
+    /** The lease the caller holds: the settle only applies while the chunk
+     *  is still held under it. */
+    leaseUntil: number;
   },
 ): Promise<{ claimed: boolean; jobFinished: boolean }> {
   const ts = now();
-  const token = crypto.randomUUID();
   const finishing = input.retryIndexes.length === 0;
   const chunkDone = finishing ? 1 : 0;
   const lastChunk = sql`${jobs.chunksDone} + ${chunkDone} >= ${jobs.chunkCount}`;
 
-  const [claim, rollup] = await db.batch([
-    db
+  return db.transaction((tx) => {
+    const claim = tx
       .update(jobChunks)
       .set({
         status: finishing ? "done" : "pending",
@@ -497,8 +484,10 @@ export async function settleChunkRound(
         sent: sql`${jobChunks.sent} + ${input.sent}`,
         failed: sql`${jobChunks.failed} + ${input.failed}`,
         completedAt: finishing ? ts : null,
-        claimToken: token,
         updatedAt: ts,
+        nextRunAt: finishing ? ts : (input.nextRunAt ?? ts),
+        leaseUntil: null,
+        attempts: 0,
       })
       .where(
         and(
@@ -506,9 +495,13 @@ export async function settleChunkRound(
           eq(jobChunks.chunkIndex, input.chunkIndex),
           eq(jobChunks.status, "pending"),
           eq(jobChunks.round, input.round),
+          eq(jobChunks.leaseUntil, input.leaseUntil),
         ),
-      ),
-    db
+      )
+      .run();
+    if (changes(claim) === 0) return { claimed: false, jobFinished: false };
+
+    const rollup = tx
       .update(jobs)
       .set({
         sent: sql`${jobs.sent} + ${input.sent}`,
@@ -517,59 +510,102 @@ export async function settleChunkRound(
         status: sql`CASE WHEN ${lastChunk} THEN (CASE WHEN ${jobs.failed} + ${input.failed} > 0 THEN 'completed_with_errors' ELSE 'completed' END) WHEN ${jobs.status} = 'queued' THEN 'running' ELSE ${jobs.status} END`,
         completedAt: sql`CASE WHEN ${lastChunk} THEN ${ts} ELSE ${jobs.completedAt} END`,
       })
-      .where(
-        and(
-          eq(jobs.id, input.jobId),
-          sql`EXISTS (SELECT 1 FROM ${jobChunks} WHERE ${jobChunks.jobId} = ${input.jobId} AND ${jobChunks.chunkIndex} = ${input.chunkIndex} AND ${jobChunks.claimToken} = ${token})`,
-        ),
-      )
-      .returning({ status: jobs.status }),
-  ]);
+      .where(eq(jobs.id, input.jobId))
+      .returning({ status: jobs.status })
+      .all();
+    const status: JobStatus | undefined = rollup[0]?.status;
+    return {
+      claimed: true,
+      jobFinished: finishing && (status === "completed" || status === "completed_with_errors"),
+    };
+  });
+}
 
-  const claimed = claim.meta.changes > 0;
-  const status: JobStatus | undefined = rollup[0]?.status;
-  return {
-    claimed,
-    jobFinished: claimed && finishing && (status === "completed" || status === "completed_with_errors"),
-  };
+/* ------------------------------------------------------------------ */
+/* Chunk runner leases                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Claims up to `limit` pending chunks that are due and not leased (or whose
+ * lease has expired), leasing them until `leaseUntil`, oldest due first. One
+ * statement, so two claims can never take the same chunk. Taking over an
+ * expired lease counts as an attempt: the run that held it never finished.
+ */
+export async function claimDueChunks(db: Db, opts: { now: number; leaseUntil: number; limit: number }) {
+  return db
+    .update(jobChunks)
+    .set({
+      leaseUntil: opts.leaseUntil,
+      attempts: sql`${jobChunks.attempts} + (CASE WHEN ${jobChunks.leaseUntil} IS NULL THEN 0 ELSE 1 END)`,
+      updatedAt: opts.now,
+    })
+    .where(
+      sql`rowid IN (SELECT rowid FROM ${jobChunks} WHERE ${jobChunks.status} = 'pending' AND ${jobChunks.nextRunAt} <= ${opts.now} AND (${jobChunks.leaseUntil} IS NULL OR ${jobChunks.leaseUntil} <= ${opts.now}) ORDER BY ${jobChunks.nextRunAt} LIMIT ${opts.limit})`,
+    )
+    .returning({
+      jobId: jobChunks.jobId,
+      chunkIndex: jobChunks.chunkIndex,
+      round: jobChunks.round,
+      attempts: jobChunks.attempts,
+      leaseUntil: sql<number>`${jobChunks.leaseUntil}`,
+    });
+}
+
+/** A run of `round` failed for an infrastructure reason: drop the lease,
+ *  count the attempt, and make the chunk due again at `nextRunAt`. */
+export async function releaseChunkForRetry(
+  db: Db,
+  input: { jobId: string; chunkIndex: number; round: number; leaseUntil: number; nextRunAt: number },
+): Promise<void> {
+  await db
+    .update(jobChunks)
+    .set({ leaseUntil: null, attempts: sql`${jobChunks.attempts} + 1`, nextRunAt: input.nextRunAt, updatedAt: now() })
+    .where(
+      and(
+        eq(jobChunks.jobId, input.jobId),
+        eq(jobChunks.chunkIndex, input.chunkIndex),
+        eq(jobChunks.status, "pending"),
+        eq(jobChunks.round, input.round),
+        eq(jobChunks.leaseUntil, input.leaseUntil),
+      ),
+    );
 }
 
 /**
- * Reaper: claims up to `limit` pending chunks idle since before
- * `staleBefore` that still have re-enqueues left — bumping their requeue
- * count and progress stamp in the same statement, so two overlapping cron
- * runs can't both pick a chunk — and returns them for re-enqueueing.
+ * Extends a lease the caller still holds (same round, same lease value).
+ * Returns false when it no longer does: the round settled, or the lease
+ * expired and another run took the chunk over. Synchronous on purpose: the
+ * caller records the new lease before anything else can read the old one.
  */
-export async function claimStaleChunks(
+export function renewChunkLease(
   db: Db,
-  opts: { staleBefore: number; maxRequeues: number; limit: number },
-) {
-  return db
+  input: { jobId: string; chunkIndex: number; round: number; leaseUntil: number; newLeaseUntil: number },
+): boolean {
+  const result = db
     .update(jobChunks)
-    .set({ requeues: sql`${jobChunks.requeues} + 1`, updatedAt: now() })
-    .where(
-      sql`rowid IN (SELECT rowid FROM ${jobChunks} WHERE ${jobChunks.status} = 'pending' AND ${jobChunks.updatedAt} < ${opts.staleBefore} AND ${jobChunks.requeues} < ${opts.maxRequeues} ORDER BY ${jobChunks.updatedAt} LIMIT ${opts.limit})`,
-    )
-    .returning({ jobId: jobChunks.jobId, chunkIndex: jobChunks.chunkIndex, round: jobChunks.round });
-}
-
-/** Reaper: pending chunks idle since before `staleBefore` that have used up
- *  their re-enqueues — to be force-finished. */
-export async function listAbandonedChunks(
-  db: Db,
-  opts: { staleBefore: number; maxRequeues: number; limit: number },
-) {
-  return db
-    .select({ jobId: jobChunks.jobId, chunkIndex: jobChunks.chunkIndex })
-    .from(jobChunks)
+    .set({ leaseUntil: input.newLeaseUntil })
     .where(
       and(
+        eq(jobChunks.jobId, input.jobId),
+        eq(jobChunks.chunkIndex, input.chunkIndex),
         eq(jobChunks.status, "pending"),
-        lt(jobChunks.updatedAt, opts.staleBefore),
-        gte(jobChunks.requeues, opts.maxRequeues),
+        eq(jobChunks.round, input.round),
+        eq(jobChunks.leaseUntil, input.leaseUntil),
       ),
     )
-    .limit(opts.limit);
+    .run();
+  return changes(result) > 0;
+}
+
+/** At boot nothing is running (one instance, ADR 0007), so every lease left
+ *  behind belongs to a run the previous process never finished: release them
+ *  now, counting the attempt, instead of waiting for them to expire. */
+export async function releaseAbandonedLeases(db: Db): Promise<number> {
+  const result = await db
+    .update(jobChunks)
+    .set({ leaseUntil: null, attempts: sql`${jobChunks.attempts} + 1` })
+    .where(and(eq(jobChunks.status, "pending"), isNotNull(jobChunks.leaseUntil)));
+  return changes(result);
 }
 
 /* ------------------------------------------------------------------ */
@@ -578,13 +614,45 @@ export async function listAbandonedChunks(
 
 export type NewMessageRow = Omit<typeof messages.$inferInsert, "id" | "createdAt">;
 
+const insertMessage = prepared((db) =>
+  db
+    .insert(messages)
+    .values({
+      jobId: sql.placeholder("jobId"),
+      appId: sql.placeholder("appId"),
+      recipient: sql.placeholder("recipient"),
+      body: sql.placeholder("body"),
+      provider: sql.placeholder("provider"),
+      status: sql.placeholder("status"),
+      reason: sql.placeholder("reason"),
+      trackingId: sql.placeholder("trackingId"),
+      createdAt: sql.placeholder("createdAt"),
+    })
+    .prepare(),
+);
+
+/** One prepared single-row insert per message, all in one transaction:
+ *  faster than multi-row INSERTs that drizzle would build and prepare anew
+ *  for every group. */
 export async function insertMessages(db: Db, rows: readonly NewMessageRow[]): Promise<void> {
   if (rows.length === 0) return;
-  const ts = now();
-  const stamped = rows.map((row) => ({ ...row, createdAt: ts }));
-  const rowGroups = chunkArray(stamped, HISTORY_INSERT_ROWS);
-  const statements = rowGroups.map((group) => db.insert(messages).values(group));
-  await runBatched(db, statements, MAX_STATEMENTS_PER_BATCH);
+  const statement = insertMessage(db);
+  const createdAt = now();
+  db.transaction(() => {
+    for (const row of rows) {
+      statement.run({
+        jobId: row.jobId,
+        appId: row.appId,
+        recipient: row.recipient,
+        body: row.body ?? null,
+        provider: row.provider ?? null,
+        status: row.status,
+        reason: row.reason ?? null,
+        trackingId: row.trackingId ?? null,
+        createdAt,
+      });
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -666,6 +734,12 @@ export async function createAdmin(db: Db, input: { username: string; passwordHas
   return firstOrThrow(rows, "createAdmin");
 }
 
+/** Replaces a password hash with a stronger one for the same password (the
+ *  argon2id upgrade at sign-in). Sessions stay valid. */
+export async function upgradeAdminPasswordHash(db: Db, id: number, passwordHash: string): Promise<void> {
+  await db.update(admins).set({ passwordHash, updatedAt: now() }).where(eq(admins.id, id));
+}
+
 /** Sets a new password and bumps the session version, which signs out every
  *  existing session. Returns the new version, or undefined for no such admin. */
 export async function updateAdminPassword(db: Db, id: number, passwordHash: string): Promise<number | undefined> {
@@ -685,7 +759,7 @@ export async function updateAdminPassword(db: Db, id: number, passwordHash: stri
  * Claims `key` for a request. Succeeds for a new key, and takes over an
  * existing one when it has expired (created before `expiredBefore`) or when
  * the same request claimed it but never finished (locked before
- * `lockExpiredBefore`, e.g. a crashed isolate). False means another request
+ * `lockExpiredBefore`, e.g. a crashed process). False means another request
  * holds it — the caller reads the row to replay, reject, or report it busy.
  */
 export async function claimIdempotencyKey(
@@ -701,7 +775,7 @@ export async function claimIdempotencyKey(
       set: { requestHash: input.requestHash, responseStatus: null, responseBody: null, createdAt: ts, lockedAt: ts },
       setWhere: sql`${idempotencyKeys.createdAt} < ${input.expiredBefore} OR (${idempotencyKeys.responseStatus} IS NULL AND ${idempotencyKeys.lockedAt} < ${input.lockExpiredBefore} AND ${idempotencyKeys.requestHash} = ${input.requestHash})`,
     });
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 export async function getIdempotencyKey(db: Db, appId: number, key: string) {
@@ -754,7 +828,7 @@ export async function consumeDailyQuota(
       set: { recipients: sql`${appUsage.recipients} + ${input.count}` },
       setWhere: sql`${appUsage.recipients} + ${input.count} <= ${input.quota}`,
     });
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 export async function getAppUsage(db: Db, appId: number, day: string): Promise<number> {
@@ -768,19 +842,7 @@ export async function getAppUsage(db: Db, appId: number, day: string): Promise<n
 
 export async function setAppDailyQuota(db: Db, id: number, quota: number | null): Promise<boolean> {
   const result = await db.update(apps).set({ dailyQuota: quota }).where(eq(apps.id, id));
-  return result.meta.changes > 0;
-}
-
-export async function setAppIpAllowlist(
-  db: Db,
-  id: number,
-  input: { enabled: boolean; entries: string[] },
-): Promise<boolean> {
-  const result = await db
-    .update(apps)
-    .set({ ipAllowlistEnabled: input.enabled, ipAllowlist: input.entries })
-    .where(eq(apps.id, id));
-  return result.meta.changes > 0;
+  return changes(result) > 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -788,18 +850,19 @@ export async function setAppIpAllowlist(
 /* ------------------------------------------------------------------ */
 
 /**
- * One cron run's slice of the retention purge (RETENTION_DAYS): finished
+ * One maintenance run's slice of the retention purge (RETENTION_DAYS): finished
  * jobs created before the cutoff, oldest first, with their messages and
  * chunk rows. Messages are found through their job (messages_job_idx), so
  * no index on messages.created_at is paid for on every recipient insert.
  *
- * Each round is one batch (one transaction): up to `batchRows` messages of
- * the oldest purgeable jobs — picked by a LIMITed subquery, since D1's
- * SQLite has no DELETE ... LIMIT — then the chunks and rows of those jobs
- * left with no messages. A job with more messages than one round deletes
- * stays until a later round empties it, so no message outlives its job. At
- * most `maxBatches` rounds keep a run inside its query and duration budget.
- * Unfinished jobs are never purged; the reaper finishes stalled ones.
+ * Each round is one transaction: up to `batchRows` messages of the oldest
+ * purgeable jobs — picked by a LIMITed subquery — then the chunks and rows
+ * of those jobs left with no messages (payloads and round results go with
+ * the job row, ON DELETE CASCADE). A job with more messages than one round
+ * deletes stays until a later round empties it, so no message outlives its
+ * job. At most `maxBatches` rounds per run keep each run short: bun:sqlite
+ * blocks the event loop while a statement runs. Unfinished jobs are never
+ * purged; the Chunk runner finishes every chunk eventually.
  */
 export async function purgeOlderThan(
   db: Db,
@@ -824,26 +887,32 @@ export async function purgeOlderThan(
       .from(messages)
       .where(inArray(messages.jobId, purgeable))
       .limit(opts.batchRows);
-    const [messagesResult, chunksResult, jobsResult] = await db.batch([
-      db.delete(messages).where(inArray(messages.id, messageIds)),
-      db
-        .delete(jobChunks)
-        .where(
-          and(
-            inArray(jobChunks.jobId, purgeable),
-            sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.jobId} = ${jobChunks.jobId})`,
-          ),
-        ),
-      db
-        .delete(jobs)
-        .where(
-          and(inArray(jobs.id, purgeable), sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.jobId} = ${jobs.id})`),
-        ),
+    const [messagesChanged, chunksChanged, jobsChanged] = db.transaction((tx) => [
+      changes(tx.delete(messages).where(inArray(messages.id, messageIds)).run()),
+      changes(
+        tx
+          .delete(jobChunks)
+          .where(
+            and(
+              inArray(jobChunks.jobId, purgeable),
+              sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.jobId} = ${jobChunks.jobId})`,
+            ),
+          )
+          .run(),
+      ),
+      changes(
+        tx
+          .delete(jobs)
+          .where(
+            and(inArray(jobs.id, purgeable), sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.jobId} = ${jobs.id})`),
+          )
+          .run(),
+      ),
     ]);
-    messagesDeleted += messagesResult.meta.changes;
-    jobChunksDeleted += chunksResult.meta.changes;
-    jobsDeleted += jobsResult.meta.changes;
-    if (messagesResult.meta.changes < opts.batchRows && jobsResult.meta.changes < opts.batchRows) break;
+    messagesDeleted += messagesChanged;
+    jobChunksDeleted += chunksChanged;
+    jobsDeleted += jobsChanged;
+    if (messagesChanged < opts.batchRows && jobsChanged < opts.batchRows) break;
   }
 
   return { messages: messagesDeleted, jobChunks: jobChunksDeleted, jobs: jobsDeleted };
@@ -860,9 +929,9 @@ export async function purgeExpiredKeysAndUsage(
     const result = await db.run(
       sql`DELETE FROM ${idempotencyKeys} WHERE rowid IN (SELECT rowid FROM ${idempotencyKeys} WHERE ${idempotencyKeys.createdAt} < ${opts.keysCreatedBefore} LIMIT ${opts.batchRows})`,
     );
-    keysDeleted += result.meta.changes;
-    if (result.meta.changes < opts.batchRows) break;
+    keysDeleted += changes(result);
+    if (changes(result) < opts.batchRows) break;
   }
   const usageResult = await db.delete(appUsage).where(lt(appUsage.day, opts.beforeDay));
-  return { idempotencyKeys: keysDeleted, appUsage: usageResult.meta.changes };
+  return { idempotencyKeys: keysDeleted, appUsage: changes(usageResult) };
 }

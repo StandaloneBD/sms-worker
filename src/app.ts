@@ -3,8 +3,6 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { apiRoutes } from "./api";
 import { adminRoutes } from "./ui";
-import { handleQueue } from "./queue/consumer";
-import { handleScheduled } from "./queue/scheduled";
 import type { AppEnv } from "./shared/types";
 
 // strict: false — /admin and /admin/ are the same page.
@@ -27,7 +25,7 @@ export function corsOriginFor(requestOrigin: string, configured: string | undefi
 // API + health only: the admin UI is same-origin, cookie-authenticated
 // forms and has no business answering cross-origin requests.
 const apiCors = cors({
-  origin: (origin, c) => corsOriginFor(origin, (c.env as Env | undefined)?.CORS_ORIGINS),
+  origin: (origin, c) => corsOriginFor(origin, c.env.config.corsOrigins),
   // Explicit lists: a "*" wildcard never covers Authorization, so browsers
   // would fail the preflight of every authenticated call.
   allowMethods: ["GET", "POST", "PUT", "DELETE"],
@@ -35,13 +33,12 @@ const apiCors = cors({
   exposeHeaders: ["Idempotent-Replayed"],
   maxAge: 86400,
 });
-// HSTS on every HTTPS response; the custom domain is HTTPS-only anyway, this
-// stops a browser from ever trying plain HTTP first.
+// HSTS on every response. TLS ends at Caddy, so the request we see is plain
+// HTTP whatever the browser used; browsers ignore the header over HTTP
+// (local development), and the public site is HTTPS-only.
 app.use("*", async (c, next) => {
   await next();
-  if (new URL(c.req.url).protocol === "https:") {
-    c.header("Strict-Transport-Security", "max-age=31536000");
-  }
+  c.header("Strict-Transport-Security", "max-age=31536000");
 });
 app.use("/v1/*", apiCors);
 app.use("/health", apiCors);
@@ -76,9 +73,3 @@ app.onError((err, c) => {
     ? c.json({ error: "internal error" }, 500)
     : c.text("Internal error", 500);
 });
-
-export default {
-  fetch: app.fetch,
-  queue: handleQueue,
-  scheduled: handleScheduled,
-} satisfies ExportedHandler<Env>;

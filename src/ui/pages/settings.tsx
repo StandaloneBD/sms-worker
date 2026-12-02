@@ -1,7 +1,6 @@
 /** GET/POST /settings — the signed-in admin changes their own password. */
 
 import type { Context } from "hono";
-import { getDb } from "../../db";
 import { updateAdminPassword } from "../../db/queries";
 import { hashPassword, verifyPassword } from "../../shared/crypto";
 import type { AppEnv } from "../../shared/types";
@@ -17,7 +16,7 @@ import { formRaw } from "../util";
 const MIN_PASSWORD_LENGTH = 8;
 
 export async function settingsGet(c: Context<AppEnv>): Promise<Response> {
-  const db = getDb(c.env);
+  const db = c.env.db;
   const adminId = c.get("adminId");
   const admin = await getAdminById(db, adminId);
   const flash = readFlash(c);
@@ -82,7 +81,7 @@ export async function settingsPost(c: Context<AppEnv>): Promise<Response> {
     );
   }
 
-  const db = getDb(c.env);
+  const db = c.env.db;
   const admin = await getAdminById(db, adminId);
   if (!admin || !(await verifyPassword(currentPassword, admin.passwordHash))) {
     return redirectFlash(c, adminPath("/settings"), "Current password is incorrect.", "error");

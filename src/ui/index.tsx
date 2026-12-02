@@ -19,7 +19,6 @@ import { readFlash } from "./flash";
 import {
   appActivePost,
   appConfigGet,
-  appIpAllowlistPost,
   appMaskingCreatePost,
   appMaskingDeletePost,
   appProvidersPost,
@@ -43,8 +42,8 @@ import { authMiddleware, csrfMiddleware } from "./session";
 export const adminRoutes = new Hono<AppEnv>({ strict: false });
 
 // Pages run no inline script: confirm prompts, row details and provider
-// reordering come from public/admin/*.js, served as static assets before the
-// Worker runs (see wrangler.jsonc "assets" and public/_headers);
+// reordering come from public/admin/*.js, served as static routes ahead of
+// the app (src/server.ts);
 // inline styles stay allowed for the shell's <style> block and style attrs.
 const ADMIN_CSP = [
   "default-src 'none'",
@@ -94,7 +93,6 @@ adminRoutes.get("/apps/:id/config", appConfigGet);
 adminRoutes.post("/apps/:id/active", appActivePost);
 adminRoutes.post("/apps/:id/rotate-key", appRotateKeyPost);
 adminRoutes.post("/apps/:id/providers", appProvidersPost);
-adminRoutes.post("/apps/:id/ip-allowlist", appIpAllowlistPost);
 adminRoutes.post("/apps/:id/quota", appQuotaPost);
 adminRoutes.post("/apps/:id/masking-profiles", appMaskingCreatePost);
 adminRoutes.post("/apps/:id/masking-profiles/:profileId/delete", appMaskingDeletePost);

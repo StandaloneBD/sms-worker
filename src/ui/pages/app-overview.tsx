@@ -2,7 +2,6 @@
  *  volume, which providers carried it, why recipients failed, latest jobs. */
 
 import type { Context } from "hono";
-import { getDb } from "../../db";
 import { getAppById, getAppUsage, listJobs } from "../../db/queries";
 import { usageDay } from "../../shared/constants";
 import type { AppEnv } from "../../shared/types";
@@ -26,7 +25,7 @@ function providerLabel(provider: string | null): string {
 
 export async function appOverviewGet(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
-  const db = getDb(c.env);
+  const db = c.env.db;
   const app = id === null ? undefined : await getAppById(db, id);
   if (!app) return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
 

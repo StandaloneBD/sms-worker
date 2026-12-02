@@ -11,9 +11,9 @@
 
 import type { Context, Next } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { getDb } from "../db";
 import { SESSION_COOKIE, SESSION_TTL_SECONDS } from "../shared/constants";
 import { signSession, verifySession, type SessionClaims } from "../shared/crypto";
+import { requestOrigin } from "../infra/client-ip";
 import type { AppEnv } from "../shared/types";
 import { getAdminById } from "./data";
 import { adminPath } from "./paths";
@@ -21,7 +21,7 @@ import { adminPath } from "./paths";
 /** Signs a fresh session token (exp = now + SESSION_TTL_SECONDS) and sets the cookie. */
 export async function createSession(c: Context<AppEnv>, claims: SessionClaims): Promise<void> {
   const expiresAt = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const token = await signSession(c.env, claims, expiresAt);
+  const token = await signSession(c.env.config.sessionSecret, claims, expiresAt);
   setCookie(c, SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "Lax",
@@ -45,9 +45,9 @@ export function clearSession(c: Context<AppEnv>): void {
 export async function readSession(c: Context<AppEnv>): Promise<number | null> {
   const token = getCookie(c, SESSION_COOKIE);
   if (!token) return null;
-  const claims = await verifySession(c.env, token);
+  const claims = await verifySession(c.env.config.sessionSecret, token);
   if (!claims) return null;
-  const admin = await getAdminById(getDb(c.env), claims.adminId);
+  const admin = await getAdminById(c.env.db, claims.adminId);
   return admin && admin.sessionVersion === claims.version ? admin.id : null;
 }
 
@@ -61,7 +61,11 @@ export async function authMiddleware(c: Context<AppEnv>, next: Next): Promise<Re
   await next();
 }
 
-/** Browser POSTs must come from the same origin, including scheme/port. */
+/**
+ * Browser POSTs must come from the same origin, including scheme/port. The
+ * scheme is the one the browser used, which Caddy reports (requestOrigin):
+ * the URL Bun sees is http because Caddy terminates TLS (ADR 0007).
+ */
 export async function csrfMiddleware(c: Context<AppEnv>, next: Next): Promise<Response | void> {
   if (c.req.method === "POST") {
     if (c.req.header("Sec-Fetch-Site") === "cross-site") return c.text("Forbidden: cross-origin request", 403);
@@ -73,7 +77,7 @@ export async function csrfMiddleware(c: Context<AppEnv>, next: Next): Promise<Re
       } catch {
         return c.text("Forbidden: invalid Origin", 403);
       }
-      if (sourceOrigin !== new URL(c.req.url).origin) {
+      if (sourceOrigin !== requestOrigin(c)) {
         return c.text("Forbidden: cross-origin request", 403);
       }
     }
