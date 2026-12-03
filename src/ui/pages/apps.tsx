@@ -16,6 +16,7 @@ import {
   deleteTemplate,
   getAppById,
   getAppUsage,
+  listAppCredentials,
   listApps,
   listMaskingProfiles,
   listTemplates,
@@ -252,7 +253,7 @@ function CredentialRow({ row }: { row: AppCredentialRow }) {
               {own.updatedAt !== null ? <span>Updated {formatTs(own.updatedAt)}</span> : <span />}
               <label>
                 <input class="check" type="checkbox" name={`${provider}_clearApiKey`} value="on" />
-                Use the global key
+                {global.hasApiKey ? "Use the global key" : "Remove key (no global key set)"}
               </label>
             </div>
           ) : null}
@@ -394,9 +395,9 @@ async function renderAppConfig(
           </ol>
           <div class="panel-foot">
             <p class="hint" style="margin:0 0 12px">
-              Overrides the global credentials (Admin → Providers) for every send of this app, field by field:
-              leave a field blank to use the global value. A masking profile named by a request overrides
-              these in turn.
+              Overrides the global credentials (Admin → Providers) for every send of this app. Leave a field
+              blank to use the global value. An app API key is a different provider account, so it needs its
+              own sender identity too. A masking profile named by a request overrides these in turn.
             </p>
             <button type="submit" class="btn btn-primary">
               Save credentials
@@ -675,10 +676,12 @@ export async function appCredentialsPost(c: Context<AppEnv>): Promise<Response> 
   if (!app) return notFoundOrRedirect(c);
 
   const body = await c.req.parseBody();
+  const keySaved = new Set((await listAppCredentials(db, id)).filter((row) => row.apiKeyEnc).map((row) => row.provider));
   const inputs: AppCredentialsInput[] = [];
   // Validate every provider before writing any, so one bad key never leaves
   // the others half-saved.
   for (const provider of PROVIDER_NAMES) {
+    const label = PROVIDER_LABELS[provider];
     const senderId = formStr(body[`${provider}_senderId`]);
     const username = formStr(body[`${provider}_username`]);
     const senderName = formStr(body[`${provider}_senderName`]);
@@ -687,7 +690,28 @@ export async function appCredentialsPost(c: Context<AppEnv>): Promise<Response> 
 
     const credentialError = providerCredentialError({ apiKey, senderId, senderName, username });
     if (credentialError) {
-      return redirectFlash(c, appPath(id, "config"), `${PROVIDER_LABELS[provider]}: ${credentialError}`, "error");
+      return redirectFlash(c, appPath(id, "config"), `${label}: ${credentialError}`, "error");
+    }
+
+    // A typed key wins over the "use the global key" box.
+    const ownKey = apiKey !== "" || (keySaved.has(provider) && !clearApiKey);
+    // A sender identity belongs to one provider account. With the App's own
+    // key, an inherited global sender would be sent under the wrong account
+    // (ADR 0009), so the App's key needs the App's own sender identity; a
+    // MimSms username names the account, so it needs the App's own key.
+    if (ownKey && usesSenderId(provider) && !senderId) {
+      return redirectFlash(c, appPath(id, "config"), `${label}: an app API key needs the app's own sender ID.`, "error");
+    }
+    if (ownKey && provider === "mimsms" && (!username || !senderName)) {
+      return redirectFlash(
+        c,
+        appPath(id, "config"),
+        `${label}: an app API key needs the app's own username and sender name.`,
+        "error",
+      );
+    }
+    if (!ownKey && provider === "mimsms" && username) {
+      return redirectFlash(c, appPath(id, "config"), `${label}: an app username needs the app's own API key.`, "error");
     }
 
     inputs.push({
@@ -697,7 +721,7 @@ export async function appCredentialsPost(c: Context<AppEnv>): Promise<Response> 
       senderId: usesSenderId(provider) ? senderId || null : null,
       username: provider === "mimsms" ? username || null : null,
       senderName: provider === "mimsms" ? senderName || null : null,
-      apiKeyEnc: clearApiKey ? null : apiKey ? await encryptSecret(c.env.config.encryptionKey, apiKey) : undefined,
+      apiKeyEnc: apiKey ? await encryptSecret(c.env.config.encryptionKey, apiKey) : clearApiKey ? null : undefined,
     });
   }
 

@@ -34,6 +34,26 @@ Provider's credentials work short of calling the API with an App's key.
   `jobs.origin = 'test'` (null for everything the App sends through the
   API), and not charged to the Daily Quota.
 
+## Amendment (2026-12-03): keys and sender identities stay together
+
+Fields resolve independently, so a send could use one account's API key with
+another account's sender identity: a masking profile bought on the global
+account, with no key of its own, started sending with an App's key as soon as
+the App got one; an App key with an inherited global sender did the same.
+
+- Saving App Credentials refuses an App API key without the App's own sender
+  identity (sender id; MiMSMS username and sender name), and a MiMSMS
+  username without the App's own key. A typed key wins over the "use the
+  global key" box.
+- `buildDispatchPlan` adds a warning when the key comes from a masking
+  profile or the App's credentials and a sender field from another level.
+  A global key with an overridden sender stays silent: that is how masking
+  profiles have always worked. It is a warning, not an omission, because two
+  levels can legitimately hold the same account.
+- A test send records its history in one transaction and, if that fails,
+  still shows the outcome instead of an error page that would invite a
+  second SMS; its form disables its button once submitted.
+
 ## Consequences
 
 - Rotating `ENCRYPTION_KEY` now also breaks App Credentials keys.
@@ -41,7 +61,7 @@ Provider's credentials work short of calling the API with an App's key.
   lists and the job detail page. The dashboard and overview volume charts and
   the 24-hour sent/failed stats leave them out: they are an Admin checking
   credentials, not the App's traffic. Provider health still counts them (see
-  the amendment below).
+  the circuit-breaker amendment below).
 - The App's API does not see them: `GET /v1/sms/jobs/:id` and
   `/messages` answer 404 for a test send's job id, and the job response has
   no `origin` field. A nullable column rather than a third `kind`, because
@@ -49,6 +69,8 @@ Provider's credentials work short of calling the API with an App's key.
   shares with a Send.
 - Reloading the test-send result page resubmits the form (the browser asks
   first) and sends again.
+- A test send works for an inactive App (the page says so): the App's API
+  key is refused, but an Admin's test send still goes out.
 
 ## Amendment (2026-12-03): circuit breaker per provider account
 

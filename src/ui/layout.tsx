@@ -3,7 +3,8 @@
  * sign-out), a max-width page column, and one inline <style> block. No
  * external assets besides the Google Fonts link, and no client-side JS
  * beyond /admin/confirm.js, which prompts before submitting any form with a
- * data-confirm attribute, /admin/expand.js, which opens and closes row
+ * data-confirm attribute and blocks a second submit of one with
+ * data-submit-once, /admin/expand.js, which opens and closes row
  * details, and /admin/provider-order.js on pages with a provider order
  * (the admin CSP forbids inline script). Those scripts and the favicon are
  * static files in public/, served as static routes (src/server.ts).
