@@ -109,6 +109,15 @@ async function decryptCached(encryptionKey: string, ciphertext: string): Promise
   return plain;
 }
 
+/** Circuit-breaker key for a provider account: the provider name plus the
+ *  first 8 hex of the API key's SHA-256. Enough to tell accounts apart in
+ *  one process, not enough to recover the key; it appears in logs, the key
+ *  never does. */
+function healthKeyOf(provider: ProviderName, apiKey: string): string {
+  const fingerprint = new Bun.CryptoHasher("sha256").update(apiKey).digest("hex").slice(0, 8);
+  return `${provider}:${fingerprint}`;
+}
+
 export async function buildDispatchPlan(
   env: Pick<Services, "config" | "db">,
   appId: number,
@@ -166,7 +175,7 @@ export async function buildDispatchPlan(
           continue;
         }
         const Adapter = item.provider === "bulksmsbd" ? BulkSmsBd : WhiteInfoBd;
-        entries.push({ provider: new Adapter({ apiKey, senderId }) });
+        entries.push({ provider: new Adapter({ apiKey, senderId }), healthKey: healthKeyOf(item.provider, apiKey) });
       } else {
         const username = pick("username");
         const senderName = pick("senderName");
@@ -174,7 +183,10 @@ export async function buildDispatchPlan(
           warnings.push("mimsms omitted: username/senderName not configured");
           continue;
         }
-        entries.push({ provider: new MimSms({ apiKey, username, senderName }) });
+        entries.push({
+          provider: new MimSms({ apiKey, username, senderName }),
+          healthKey: healthKeyOf(item.provider, apiKey),
+        });
       }
     } catch (err) {
       // Details go to the log only: warnings reach API clients.

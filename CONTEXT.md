@@ -59,7 +59,10 @@ service's name; it no longer runs on Cloudflare Workers.)
 - **Dispatch** — The provider-failover loop: try each enabled Provider in
   Priority order until a recipient is accepted. At-least-once by design: an
   ambiguous transport failure falls through to the next Provider. Providers
-  that keep failing at the transport level are tried last for a minute.
+  that keep failing at the transport level are tried last for a minute —
+  tracked per provider account (Provider plus a fingerprint of the API key),
+  so one App's failing App Credentials don't demote the Provider for other
+  Apps.
 - **Failure kind** — Why a Provider attempt didn't accept a recipient:
   `transport` (no definitive answer — the SMS may or may not have gone out),
   `provider` (refused for a reason on the Provider's side: account, balance,
