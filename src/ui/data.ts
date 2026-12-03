@@ -4,7 +4,7 @@
  * handle every other query helper takes — src/db itself is untouched.
  */
 
-import { and, asc, desc, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/queries";
 import { getGlobalProviders, listAppCredentials } from "../db/queries";
 import { admins, appProviders, jobs, messages } from "../db/schema";
@@ -217,7 +217,14 @@ export interface AppBreakdown {
  *  failed (failures only, from the partial messages_app_failed_idx). */
 export async function appBreakdown(db: Db, appId: number, days: number): Promise<AppBreakdown> {
   const since = Math.floor(Date.now() / 1000) - days * DAY_SECONDS;
-  const scope = and(eq(messages.appId, appId), gte(messages.createdAt, since));
+  // Test Sends left out, as in dailyVolume. A test send's message carries
+  // its job's createdAt, so the App's test jobs in the same window are all
+  // of them: one bounded range of jobs_app_created_idx, evaluated once.
+  const testJobs = db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(and(eq(jobs.appId, appId), gte(jobs.createdAt, since), eq(jobs.origin, "test")));
+  const scope = and(eq(messages.appId, appId), gte(messages.createdAt, since), notInArray(messages.jobId, testJobs));
   const count = sql<number>`count(*)`;
 
   const [providerRows, reasonRows] = await Promise.all([

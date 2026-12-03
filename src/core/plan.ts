@@ -120,7 +120,7 @@ async function decryptCached(encryptionKey: string, ciphertext: string): Promise
  *  first 8 hex of the API key's SHA-256. Enough to tell accounts apart in
  *  one process, not enough to recover the key; it appears in logs, the key
  *  never does. */
-function healthKeyOf(provider: ProviderName, apiKey: string): string {
+function accountHealthKey(provider: ProviderName, apiKey: string): string {
   const fingerprint = new Bun.CryptoHasher("sha256").update(apiKey).digest("hex").slice(0, 8);
   return `${provider}:${fingerprint}`;
 }
@@ -207,7 +207,7 @@ export async function buildDispatchPlan(
           continue;
         }
         const Adapter = item.provider === "bulksmsbd" ? BulkSmsBd : WhiteInfoBd;
-        entries.push({ provider: new Adapter({ apiKey, senderId }), healthKey: healthKeyOf(item.provider, apiKey) });
+        entries.push({ provider: new Adapter({ apiKey, senderId }), healthKey: accountHealthKey(item.provider, apiKey) });
       } else {
         const username = pick("username");
         const senderName = pick("senderName");
@@ -217,7 +217,7 @@ export async function buildDispatchPlan(
         }
         entries.push({
           provider: new MimSms({ apiKey, username, senderName }),
-          healthKey: healthKeyOf(item.provider, apiKey),
+          healthKey: accountHealthKey(item.provider, apiKey),
         });
       }
     } catch (err) {

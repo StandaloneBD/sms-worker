@@ -244,9 +244,8 @@ export async function testSendPost(c: Context<AppEnv>): Promise<Response> {
 }
 
 /** Records a test send like a Send (src/api/sms.ts): one jobs row and its
- *  message, in one transaction. Synchronous: the page links to the job. */
-/** Recorded like a Send (src/api/sms.ts), but marked as a test send
- *  (`origin: "test"`): hidden from the App's API and the charts. */
+ *  message, in one transaction, marked `origin: "test"` so it is hidden
+ *  from the App's API and the charts. Synchronous: the page links to the job. */
 function recordTestSend(db: Db, appId: number, form: TestForm, result: DispatchResultItem): string {
   const jobId = crypto.randomUUID();
   const ts = Math.floor(Date.now() / 1000);

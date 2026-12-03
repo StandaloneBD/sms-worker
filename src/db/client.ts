@@ -9,13 +9,15 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import * as schema from "./schema";
 import type { Db } from "./queries";
 
-/** The drizzle migrations shipped with the app. */
-export const MIGRATIONS_DIR = new URL("../../drizzle", import.meta.url).pathname;
+/** The drizzle migrations shipped with the app. fileURLToPath, not
+ *  URL.pathname, which is "/D:/..." on Windows and not a usable path. */
+export const MIGRATIONS_DIR = fileURLToPath(new URL("../../drizzle", import.meta.url));
 
 export function openDb(path: string): { db: Db; sqlite: Database } {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
