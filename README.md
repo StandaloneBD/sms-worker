@@ -106,9 +106,12 @@ in a new release (WhiteInfoBD) starts disabled until it is saved enabled
 there.
 
 An app can override those credentials with its own (Admin → Apps → app →
-Configuration → Provider credentials), field by field — e.g. a production
-and a development app on different provider accounts. Blank fields use the
-global value; a masking profile named by a request overrides both (ADR 0009).
+Configuration → Provider credentials), e.g. a production and a development
+app on different provider accounts. Blank fields use the global value. An
+app API key needs the app's own sender identity, since a sender id belongs
+to one provider account. A masking profile named by a request overrides
+both (ADR 0009); sends warn when its sender and the key in use come from
+different accounts.
 
 To check a provider, open the app's **Test send** tab: it sends one SMS with
 that app's credentials, through its provider plan or one chosen provider
@@ -237,7 +240,7 @@ empty), `GET|PUT /v1/providers` (per-app enable/priority, within the
 globally enabled providers), `GET /v1/masking-profiles`. Add
 `"maskingProfile": "<label>"` to a send/job to dispatch with that profile's
 sender identity/credentials — an unknown label is a 400. Providers without
-that profile fall back to the global sender identity unless
+that profile fall back to the app's own credentials, then the global ones, unless
 `"maskingStrict": true`, which leaves them out of the chain.
 
 Add `"requiredTemplateTokens": ["OTP"]` to a template send/job to require

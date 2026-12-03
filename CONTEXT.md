@@ -31,7 +31,8 @@ service's name; it no longer runs on Cloudflare Workers.)
   credentials (API key, sender id, username, sender name), field by field,
   used by every Send and Job of the App — e.g. separate provider accounts for
   a production and a development App. A blank field falls back to the global
-  value. Resolution per field: Masking Profile (when the request names one)
+  value, but an App API key must come with the App's own sender identity
+  (a sender id belongs to one provider account). Resolution per field: Masking Profile (when the request names one)
   → App Credentials → global Provider credentials.
 - **Test Send** — A single SMS an Admin sends as an App from the admin UI,
   through the App's Priority order or one chosen Provider (even a disabled

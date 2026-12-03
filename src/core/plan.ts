@@ -87,6 +87,13 @@ export async function loadAppConfig(db: Db, appId: number): Promise<AppDispatchC
   };
 }
 
+type CredentialSource = "profile" | "app" | "global";
+
+function describeSource(from: CredentialSource, maskingLabel: string | undefined): string {
+  if (from === "profile") return `masking profile "${maskingLabel ?? ""}"`;
+  return from === "app" ? "the App's credentials" : "the global settings";
+}
+
 export interface BuiltPlan {
   entries: DispatchPlanEntry[];
   /** Non-fatal resolution notes (e.g. masking label matched no profile). */
@@ -136,13 +143,21 @@ export async function buildDispatchPlan(
       : undefined;
     if (profile) maskingMatched = true;
     // Strict masking: a provider without the profile would send under the
-    // global sender identity instead, so it is left out of the chain.
+    // App's or the global sender identity instead, so it is left out of the chain.
     if (maskingLabel && opts.maskingStrict && !profile) {
       warnings.push(`${item.provider} omitted: no "${maskingLabel}" masking profile (maskingStrict)`);
       continue;
     }
     const global = config.globals[item.provider];
     const own = config.appCredentials[item.provider];
+    const levels: [CredentialSource, CredentialConfig | undefined][] = [
+      ["profile", profile],
+      ["app", own],
+      ["global", global],
+    ];
+    /** Where a field resolves from: the first level that sets it. */
+    const source = (field: keyof CredentialConfig): CredentialSource | undefined =>
+      levels.find(([, level]) => level?.[field])?.[0];
     const pick = (field: keyof CredentialConfig): string | null | undefined =>
       profile?.[field] ?? own?.[field] ?? global?.[field];
 
@@ -157,6 +172,23 @@ export async function buildDispatchPlan(
       if (!apiKey) {
         warnings.push(`${item.provider} omitted: no API key configured (Admin → Providers, or the App's credentials)`);
         continue;
+      }
+
+      // Fields resolve independently, so the key can come from one provider
+      // account and the sender identity from another (e.g. a masking profile
+      // bought on the global account, sent with the App's own key). A key
+      // from the global settings with an overridden sender is how masking
+      // profiles always worked, so only a key from a profile or the App is
+      // checked.
+      const keyFrom = source("apiKeyEnc") as CredentialSource;
+      const identity: (keyof CredentialConfig)[] =
+        item.provider === "mimsms" ? ["username", "senderName"] : ["senderId"];
+      const mixedFrom = identity.map(source).find((from) => from !== undefined && from !== keyFrom);
+      if (keyFrom !== "global" && mixedFrom) {
+        warnings.push(
+          `${item.provider}: API key from ${describeSource(keyFrom, maskingLabel)} but sender identity from ` +
+            `${describeSource(mixedFrom, maskingLabel)}; check both belong to the same provider account`,
+        );
       }
 
       if (item.provider === "bulksmsbd" || item.provider === "whiteinfobd") {
