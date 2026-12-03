@@ -463,11 +463,13 @@ export async function getJob(db: Db, id: string) {
   return rows[0];
 }
 
-export async function getJobForApp(db: Db, appId: number, id: string) {
+/** An App's Job by id. Test Sends are left out unless `includeTests`: the
+ *  App's own API never sees them, only the admin UI does. */
+export async function getJobForApp(db: Db, appId: number, id: string, opts: { includeTests?: boolean } = {}) {
   const rows = await db
     .select()
     .from(jobs)
-    .where(and(eq(jobs.appId, appId), eq(jobs.id, id)))
+    .where(and(eq(jobs.appId, appId), eq(jobs.id, id), opts.includeTests ? undefined : isNull(jobs.origin)))
     .limit(1);
   return rows[0];
 }
@@ -766,6 +768,7 @@ export async function listRecentMessages(
     .select({
       ...getTableColumns(messages),
       jobBody: jobs.body,
+      jobOrigin: jobs.origin,
       templateId: jobs.templateId,
       templateName: templates.name,
     })

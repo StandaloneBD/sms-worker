@@ -6,7 +6,7 @@ import { getAppById, getAppUsage, listJobs } from "../../db/queries";
 import { usageDay } from "../../shared/constants";
 import type { AppEnv } from "../../shared/types";
 import { failureRate, formatRate, ShareBars, StatTile, VolumeChart } from "../charts";
-import { AppHeader, ChunkProgress, Empty, NotFoundPage, Panel, Status } from "../components";
+import { AppHeader, ChunkProgress, Empty, NotFoundPage, Panel, Status, TestBadge } from "../components";
 import { appBreakdown, CHART_DAYS, dailyVolume, deliveryStats } from "../data";
 import { readFlash } from "../flash";
 import { Layout } from "../layout";
@@ -163,7 +163,10 @@ export async function appOverviewGet(c: Context<AppEnv>): Promise<Response> {
                         {shortId(job.id)}…
                       </a>
                     </td>
-                    <td>{job.kind}</td>
+                    <td>
+                      {job.kind}
+                      <TestBadge origin={job.origin} />
+                    </td>
                     <td>
                       <Status value={job.status} />
                     </td>

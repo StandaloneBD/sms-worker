@@ -113,8 +113,10 @@ global value; a masking profile named by a request overrides both (ADR 0009).
 To check a provider, open the app's **Test send** tab: it sends one SMS with
 that app's credentials, through its provider plan or one chosen provider
 (even one switched off), and shows the outcome and any configuration
-warnings. Test sends are recorded in the app's history but not charged to
-its daily quota.
+warnings. Test sends are recorded in the app's history with a **Test** badge,
+but not charged to its daily quota, left out of the volume charts and the
+24-hour delivery stats, and invisible to the app's own API
+(`GET /v1/sms/jobs/:id` answers 404).
 
 ## Deploy on the VPS
 

@@ -11,6 +11,8 @@ import { PROVIDER_NAMES } from "../shared/types";
 
 /** Closed enumerations that don't have a shared/types.ts export of their own. */
 const JOB_KINDS = ["sync", "bulk"] as const;
+/** Who created a Job other than the App's own API; null = the API. */
+export const JOB_ORIGINS = ["test"] as const;
 const JOB_STATUSES = ["queued", "running", "completed", "completed_with_errors", "failed"] as const;
 const JOB_CHUNK_STATUSES = ["pending", "done", "failed"] as const;
 const MESSAGE_STATUSES = ["sent", "failed"] as const;
@@ -119,6 +121,10 @@ export const jobs = sqliteTable(
     id: text("id").primaryKey(),
     appId: int("app_id").notNull(),
     kind: text("kind", { enum: JOB_KINDS }).notNull(),
+    /** null = sent by the App through the API; "test" = an Admin's Test
+     *  Send. Test sends are hidden from the App's API and left out of the
+     *  volume charts and delivery stats. */
+    origin: text("origin", { enum: JOB_ORIGINS }),
     status: text("status", { enum: JOB_STATUSES }).notNull(),
     body: text("body"),
     templateId: int("template_id"),
