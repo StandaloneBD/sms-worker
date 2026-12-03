@@ -76,7 +76,8 @@ Firefox accept it on `http://localhost`, Safari may not.
 
 ## Configuration
 
-Environment variables (`.env` locally, `env_file` in compose):
+Environment variables (`.env` locally, the stack's environment variables in
+Portainer):
 
 | Variable                   | Purpose                                                        |
 | -------------------------- | -------------------------------------------------------------- |
@@ -110,23 +111,26 @@ there.
    push, and on `master` publishes `ghcr.io/standalonebd/sms-worker:latest`
    (and `:<sha>`). A GitHub release tagged `v1.2.3` publishes `:1.2.3` and
    `:1.2`; pin one in `compose.yaml` to stay on it, and set an earlier one to
-   roll back. Or build on the VPS: `docker compose build`.
-2. **Network.** The app joins Caddy's existing `tunnel` network
-   (`compose.yaml`), with no published port; Caddy reaches it as
-   `sms-worker:3000`.
-3. **Environment.** Copy `.env.example` to `.env` next to `compose.yaml` and
-   set the secrets and `FAKE_SMS=false`.
+   roll back.
+2. **Stack.** The app runs as a Portainer stack: paste `compose.yaml` into
+   the stack's web editor. It joins Caddy's existing `tunnel` network with
+   no published port; Caddy reaches it as `sms-worker:3000`.
+3. **Data folder.** `mkdir -p ~/sms-worker/data` on the VPS, owned by uid
+   1000 (the image's `bun` user; `sudo chown -R 1000:1000 ~/sms-worker/data`
+   if `id -u` isn't 1000). The stack mounts it at `/data` by absolute path.
+   The stack's environment variables hold `ENCRYPTION_KEY`, `SESSION_SECRET`
+   and, for an empty database, `ADMIN_BOOTSTRAP_PASSWORD`.
 4. **Caddy and Cloudflare.** Add the blocks from `deploy/Caddyfile.example`
    and reload Caddy. The DNS record for `sms.shihabmridha.com` can be
    proxied (orange cloud): set SSL/TLS to **Full (strict)**, and keep Bot
    Fight Mode or "Under Attack" challenges off `sms.`, since Apps' servers
    can't solve them.
-5. **Start.** `docker compose up -d`, then `docker compose logs -f`, and sign
-   in to the admin UI once.
+5. **Start.** Deploy the stack, check the container's logs in Portainer, and
+   sign in to the admin UI once.
 6. **Provider allowlisting.** Give each provider the VPS's outbound address
    (`curl -4 https://ifconfig.me` on the VPS).
 
-Updating: `docker compose pull && docker compose up -d`. Shutdown stops
+Updating: redeploy the stack with "Re-pull image" on. Shutdown stops
 accepting connections, then waits up to 20 s for requests in progress (a
 Send waiting on a provider) and running Send Rounds, then up to 5 s for
 their history writes. A round cut off is picked up again at the next start
@@ -136,10 +140,12 @@ their history writes. A round cut off is picked up again at the next start
 VPS's crontab, and copy the result off the machine:
 
 ```sh
-docker compose exec -T sms-worker bun scripts/backup.ts /data/backups/sms-$(date +%F).db
+docker exec sms-worker bun scripts/backup.ts /data/backups/sms-$(date +%F).db
 ```
 
-Exactly one container may run against the volume at a time.
+The result lands in `~/sms-worker/data/backups/`. Don't copy `sms.db` itself
+while the app runs: recent writes may still be in `sms.db-wal`. Exactly one
+container may run against the data folder at a time.
 
 ## Moving from Cloudflare Workers
 
@@ -158,17 +164,15 @@ One-time cutover from the old Worker (D1, KV, R2, Queues):
 
    The script records the migrations D1 had applied, then applies the newer
    ones. Before cutover, run it once against a real export and check the
-   printed row counts against the admin dashboard. Then copy the file to the
-   VPS and into the `sms-data` volume before the first `up`, from the
-   directory holding `compose.yaml`:
+   printed row counts against the admin dashboard. Then, before the stack's
+   first deploy, copy the file into the data folder and give it to uid 1000:
 
    ```sh
-   scp ./data/sms.db <vps>:~/sms-worker/import/sms.db
-   docker compose run --rm -v "$PWD/import:/import:ro" sms-worker cp /import/sms.db /data/sms.db
+   scp ./data/sms.db <vps>:~/sms-worker/data/sms.db
    ```
 
-   The copy runs as the container's `bun` user, so the file in the volume
-   gets the right owner.
+   If the stack already ran on an empty database, stop it first and delete
+   any `sms.db-wal` and `sms.db-shm` next to it.
 4. Use the **same** `ENCRYPTION_KEY` and `SESSION_SECRET` as the Worker, or
    stored provider credentials stop decrypting.
 5. Start the container and send a test SMS through each provider.

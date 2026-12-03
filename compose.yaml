@@ -1,23 +1,33 @@
-# One instance only: the SQLite file and the in-process Chunk runner assume a
-# single writer (docs/adr/0007). Secrets come from .env (see .env.example).
+# The Portainer stack on the VPS (README "Deploy on the VPS"); paste this into
+# the stack's web editor. One instance only: the SQLite file and the
+# in-process Chunk runner assume a single writer (docs/adr/0007).
 services:
   sms-worker:
+    container_name: sms-worker
+    # :latest follows master; pin a release (:1.0.0) to stay on it.
     image: ghcr.io/standalonebd/sms-worker:latest
-    build: .
     restart: unless-stopped
-    env_file: .env
+    # Host folder owned by uid 1000 (the image's bun user): it holds the
+    # database and SQLite's -wal/-shm files. Absolute, since Portainer runs
+    # compose in its own container where ~ and ./ mean something else.
     volumes:
-      - sms-data:/data
+      - /home/dijkstra/sms-worker/data:/data
     # Requests in progress and running rounds get up to 20 s to finish on
     # shutdown, history writes 5 s more (src/server.ts).
     stop_grace_period: 30s
+    # The secrets are the stack's environment variables in Portainer
+    # (.env.example lists them); the rest is fixed here. No quotes around
+    # values: in this list form they'd become part of the value.
+    environment:
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - SESSION_SECRET=${SESSION_SECRET}
+      - ADMIN_BOOTSTRAP_PASSWORD=${ADMIN_BOOTSTRAP_PASSWORD}
+      - CORS_ORIGINS=*
+      - FAKE_SMS=false
     # No published ports: Caddy reaches the app as sms-worker:3000 over its
-    # existing `tunnel` network (README "Deploy on the VPS").
+    # existing `tunnel` network.
     networks:
       - tunnel
-
-volumes:
-  sms-data:
 
 networks:
   tunnel:

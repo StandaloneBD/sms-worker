@@ -2,10 +2,10 @@
  * Writes a consistent copy of the live database while the server keeps
  * running (SQLite's VACUUM INTO), for a nightly cron on the VPS:
  *
- *   docker compose exec sms-worker bun scripts/backup.ts /data/backups/sms-$(date +%F).db
+ *   docker exec sms-worker bun scripts/backup.ts /data/backups/sms-$(date +%F).db
  *
- * Copy the result off the machine: a backup on the same volume doesn't
- * survive losing the volume.
+ * Copy the result off the machine: a backup on the same disk doesn't
+ * survive losing the disk.
  */
 
 import { DEFAULT_DATABASE_PATH } from "../src/config";
