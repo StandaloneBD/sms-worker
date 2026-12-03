@@ -23,9 +23,20 @@ service's name; it no longer runs on Cloudflare Workers.)
   Providers in priority order.
 - **Masking Profile** — A per-App override of a Provider's credentials and
   sender identity (sender id/name, API key), used when an App has bought SMS
-  masking from a Provider. Absent a profile, the global Provider credentials
-  (stored encrypted, managed at Admin → Providers) are used — unless the
+  masking from a Provider. Absent a profile, the App Credentials and then
+  the global Provider credentials (stored encrypted, managed at Admin →
+  Providers) are used — unless the
   request sets `maskingStrict`, which leaves such Providers out instead.
+- **App Credentials** — A per-App override of the global Provider
+  credentials (API key, sender id, username, sender name), field by field,
+  used by every Send and Job of the App — e.g. separate provider accounts for
+  a production and a development App. A blank field falls back to the global
+  value. Resolution per field: Masking Profile (when the request names one)
+  → App Credentials → global Provider credentials.
+- **Test Send** — A single SMS an Admin sends as an App from the admin UI,
+  through the App's Priority order or one chosen Provider (even a disabled
+  one), to check its credentials. Recorded in the App's history like a Send;
+  not charged to its Daily Quota.
 - **Send** — A synchronous dispatch request: one message (or per-recipient
   messages), processed inline in the HTTP request, immediate result.
 - **Job** — An asynchronous bulk dispatch. Accepted with `202 + jobId` and

@@ -38,7 +38,8 @@ export interface SmsDynamicMessage {
 
 /**
  * Credentials a provider adapter dispatches with. Resolved per request:
- * masking profile (app-owned) → global provider settings (both encrypted at rest).
+ * masking profile (named by the request) → App Credentials → global provider
+ * settings, field by field (API keys encrypted at rest at every level).
  */
 export interface ProviderCredentials {
   apiKey: string;

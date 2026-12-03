@@ -249,6 +249,7 @@ const APP_TABS: { key: AppTab; label: string }[] = [
   { key: "jobs", label: "Jobs" },
   { key: "messages", label: "Messages" },
   { key: "config", label: "Configuration" },
+  { key: "test", label: "Test send" },
 ];
 
 /**

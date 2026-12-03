@@ -2,9 +2,12 @@
  * Dispatch-plan building: which providers, in what order, with which
  * credentials. Shared by the sync send path and the Chunk runner.
  *
- * Credential resolution per provider (CONTEXT.md "Masking Profile"):
- *   masking profile (app-owned, api key AES-GCM encrypted)
- *     → global provider settings (api key AES-GCM encrypted).
+ * Credential resolution per provider, field by field (CONTEXT.md "Masking
+ * Profile", "App Credentials"):
+ *   masking profile (app-owned, named by the request)
+ *     → App Credentials (app-owned, every send of the App)
+ *     → global provider settings.
+ * API keys are AES-GCM encrypted at every level.
  *
  * Read from SQLite on every dispatch: a local read costs microseconds, and
  * admin changes apply to the very next send (ADR 0007). Only decrypted API
@@ -12,7 +15,13 @@
  */
 
 import type { Db } from "../db/queries";
-import { getAppProviderOverrides, getGlobalProviders, listMaskingProfiles, resolveProviderPlan } from "../db/queries";
+import {
+  getAppProviderOverrides,
+  getGlobalProviders,
+  listAppCredentials,
+  listMaskingProfiles,
+  resolveProviderPlan,
+} from "../db/queries";
 import type { Services } from "../services";
 import { decryptSecret } from "../shared/crypto";
 import { errorMessage, log } from "../shared/log";
@@ -31,7 +40,8 @@ interface ProfileConfig {
   apiKeyEnc: string | null;
 }
 
-interface GlobalConfig {
+/** Credential fields shared by global settings and App Credentials. */
+interface CredentialConfig {
   senderId: string | null;
   senderName: string | null;
   username: string | null;
@@ -41,13 +51,16 @@ interface GlobalConfig {
 export interface AppDispatchConfig {
   plan: { provider: ProviderName; priority: number }[];
   /** Global provider defaults from provider_settings (ciphertext only; decrypted at use). */
-  globals: Partial<Record<ProviderName, GlobalConfig>>;
+  globals: Partial<Record<ProviderName, CredentialConfig>>;
+  /** The App's own credential overrides (App Credentials), per provider. */
+  appCredentials: Partial<Record<ProviderName, CredentialConfig>>;
   profiles: ProfileConfig[];
 }
 
 export async function loadAppConfig(db: Db, appId: number): Promise<AppDispatchConfig> {
   const globalRows = await getGlobalProviders(db);
   const profiles = await listMaskingProfiles(db, appId);
+  const appRows = await listAppCredentials(db, appId);
 
   return {
     plan: resolveProviderPlan(await getAppProviderOverrides(db, appId), globalRows),
@@ -55,6 +68,12 @@ export async function loadAppConfig(db: Db, appId: number): Promise<AppDispatchC
       globalRows.map((g) => [
         g.provider,
         { senderId: g.senderId, senderName: g.senderName, username: g.username, apiKeyEnc: g.apiKeyEnc },
+      ]),
+    ),
+    appCredentials: Object.fromEntries(
+      appRows.map((a) => [
+        a.provider,
+        { senderId: a.senderId, senderName: a.senderName, username: a.username, apiKeyEnc: a.apiKeyEnc },
       ]),
     ),
     profiles: profiles.map((p) => ({
@@ -94,7 +113,12 @@ export async function buildDispatchPlan(
   env: Pick<Services, "config" | "db">,
   appId: number,
   maskingLabel?: string,
-  opts: { maskingStrict?: boolean } = {},
+  opts: {
+    maskingStrict?: boolean;
+    /** Build a chain of just this provider, whether or not it is enabled
+     *  for the App or globally (an admin's test send of one provider). */
+    only?: ProviderName;
+  } = {},
 ): Promise<BuiltPlan> {
   if (env.config.fakeSms) {
     return { entries: [{ provider: new FakeSms() }], warnings: [] };
@@ -105,7 +129,8 @@ export async function buildDispatchPlan(
   const entries: DispatchPlanEntry[] = [];
   let maskingMatched = false;
 
-  for (const item of config.plan) {
+  const items = opts.only ? [{ provider: opts.only }] : config.plan;
+  for (const item of items) {
     const profile = maskingLabel
       ? config.profiles.find((p) => p.provider === item.provider && p.label === maskingLabel)
       : undefined;
@@ -117,22 +142,25 @@ export async function buildDispatchPlan(
       continue;
     }
     const global = config.globals[item.provider];
+    const own = config.appCredentials[item.provider];
+    const pick = (field: keyof CredentialConfig): string | null | undefined =>
+      profile?.[field] ?? own?.[field] ?? global?.[field];
 
-    // Credentials resolve masking profile → global provider settings, both
-    // stored in the database; there is no environment-variable fallback. A provider without
+    // Credentials resolve masking profile → App Credentials → global provider
+    // settings, all stored in the database; there is no environment-variable fallback. A provider without
     // usable credentials (missing, or failing to decrypt) is omitted from
     // the chain rather than failing the whole dispatch — the warning is
     // additive, callers treat warnings as non-fatal.
     try {
-      const apiKeyEnc = profile?.apiKeyEnc ?? global?.apiKeyEnc;
+      const apiKeyEnc = pick("apiKeyEnc");
       const apiKey = apiKeyEnc ? await decryptCached(env.config.encryptionKey, apiKeyEnc) : undefined;
       if (!apiKey) {
-        warnings.push(`${item.provider} omitted: no API key configured (Admin → Providers)`);
+        warnings.push(`${item.provider} omitted: no API key configured (Admin → Providers, or the App's credentials)`);
         continue;
       }
 
       if (item.provider === "bulksmsbd" || item.provider === "whiteinfobd") {
-        const senderId = profile?.senderId ?? global?.senderId;
+        const senderId = pick("senderId");
         if (!senderId) {
           warnings.push(`${item.provider} omitted: no sender id configured`);
           continue;
@@ -140,8 +168,8 @@ export async function buildDispatchPlan(
         const Adapter = item.provider === "bulksmsbd" ? BulkSmsBd : WhiteInfoBd;
         entries.push({ provider: new Adapter({ apiKey, senderId }) });
       } else {
-        const username = profile?.username ?? global?.username;
-        const senderName = profile?.senderName ?? global?.senderName;
+        const username = pick("username");
+        const senderName = pick("senderName");
         if (!username || !senderName) {
           warnings.push("mimsms omitted: username/senderName not configured");
           continue;
@@ -156,7 +184,7 @@ export async function buildDispatchPlan(
   }
 
   if (maskingLabel && !maskingMatched && !opts.maskingStrict) {
-    warnings.push(`masking profile "${maskingLabel}" matched no provider; using global credentials`);
+    warnings.push(`masking profile "${maskingLabel}" matched no provider; using the App's credentials or the global ones`);
   }
   return { entries, warnings };
 }

@@ -944,6 +944,18 @@ textarea.input { height: auto; padding: 8px 10px; }
   .prov-fields .prov-key { grid-column: auto; }
 }
 
+/* An App's credential overrides: provider rows without rank or reordering. */
+.prov.is-creds { grid-template-columns: 200px minmax(0, 1fr); padding-left: 24px; }
+.prov-inherit { font-size: 12px; color: var(--muted); margin: -4px 0 0; }
+@media (max-width: 860px) {
+  .prov.is-creds { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Test send: the outcome of one admin-initiated send. */
+.test-result { display: flex; flex-direction: column; gap: 6px; }
+.test-result .badge { align-self: flex-start; }
+.test-warnings { margin: 0; padding-left: 18px; font-size: 12px; color: var(--amber); }
+
 /* Off on the Providers page: never tried, whatever this list says. */
 .prov[data-prov-off] .prov-rank { color: var(--line); }
 .prov[data-prov-off] .prov-name { color: var(--muted); }

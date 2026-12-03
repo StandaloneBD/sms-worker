@@ -1,7 +1,7 @@
 /**
  * GET/POST /apps (list + create) and an App's configuration page
  * (/apps/:id/config): activate toggle, key rotation, daily quota, provider
- * plan, masking profiles, and template create/delete (edit lives on its own
+ * plan, App Credentials, masking profiles, and template create/delete (edit lives on its own
  * page, see ./templates). Its overview, jobs and messages are ./app-overview,
  * ./jobs and ./messages.
  */
@@ -22,14 +22,17 @@ import {
   rotateAppKey,
   setAppActive,
   setAppDailyQuota,
+  upsertAppCredentials,
   upsertAppProviders,
 } from "../../db/queries";
+import type { AppCredentialsInput } from "../../db/queries";
 import { encryptSecret, generateApiKey } from "../../shared/crypto";
 import { MAX_MESSAGE_LENGTH, MAX_TEMPLATE_NAME_LENGTH, usageDay } from "../../shared/constants";
 import { PROVIDER_NAMES } from "../../shared/types";
 import type { AppEnv, ProviderName } from "../../shared/types";
 import { AppHeader, Empty, Kv, NotFoundPage, PageHeader, Panel, Segments } from "../components";
-import { getAppProviderRows } from "../data";
+import { getAppCredentialRows, getAppProviderRows } from "../data";
+import type { AppCredentialRow } from "../data";
 import { redirectFlash, readFlash } from "../flash";
 import type { Flash } from "../flash";
 import { Layout } from "../layout";
@@ -43,6 +46,7 @@ import {
   ProviderSlot,
   ProviderTitle,
   rankCounter,
+  usesSenderId,
 } from "../provider-order";
 import { formChecked, formatTs, formStr, parseId, parseIntOr, providerCredentialError } from "../util";
 
@@ -173,14 +177,100 @@ export async function appConfigGet(c: Context<AppEnv>): Promise<Response> {
 
 type AppRow = NonNullable<Awaited<ReturnType<typeof getAppById>>>;
 
+/** "Global: X" / "Global: not set", the placeholder of an override field. */
+function inheritHint(value: string | null): string {
+  return value ? `Global: ${value}` : "Global: not set";
+}
+
+/** One provider in the App Credentials form; field names match providersPost's. */
+function CredentialRow({ row }: { row: AppCredentialRow }) {
+  const { provider, own, global } = row;
+  const id = (field: string) => `cred-${provider}-${field}`;
+  const overridden = own.hasApiKey || own.senderId !== null || own.username !== null || own.senderName !== null;
+  return (
+    <li class="prov is-creds">
+      <div class="prov-ident">
+        <h3 class="prov-name">{PROVIDER_LABELS[provider]}</h3>
+        <p class="prov-inherit">{overridden ? "Overrides the global credentials" : "Uses the global credentials"}</p>
+      </div>
+      <div class="prov-fields">
+        {usesSenderId(provider) ? (
+          <div class="field">
+            <label for={id("sender-id")}>Sender ID</label>
+            <input
+              class="input mono"
+              type="text"
+              id={id("sender-id")}
+              name={`${provider}_senderId`}
+              value={own.senderId ?? ""}
+              placeholder={inheritHint(global.senderId)}
+            />
+          </div>
+        ) : (
+          <>
+            <div class="field">
+              <label for={id("username")}>Username</label>
+              <input
+                class="input mono"
+                type="text"
+                id={id("username")}
+                name={`${provider}_username`}
+                value={own.username ?? ""}
+                placeholder={inheritHint(global.username)}
+              />
+            </div>
+            <div class="field">
+              <label for={id("sender-name")}>Sender name</label>
+              <input
+                class="input"
+                type="text"
+                id={id("sender-name")}
+                name={`${provider}_senderName`}
+                value={own.senderName ?? ""}
+                placeholder={inheritHint(global.senderName)}
+              />
+            </div>
+          </>
+        )}
+        <div class="field prov-key">
+          <div class="prov-key-head">
+            <label for={id("api-key")}>API key</label>
+            <span class={own.hasApiKey ? "badge badge-on" : "badge"}>
+              {own.hasApiKey ? "Own key" : global.hasApiKey ? "Global key" : "Not set"}
+            </span>
+          </div>
+          <input
+            class="input mono"
+            type="password"
+            id={id("api-key")}
+            name={`${provider}_apiKey`}
+            autocomplete="new-password"
+            placeholder={own.hasApiKey ? "Leave blank to keep" : "Leave blank to inherit"}
+          />
+          {own.hasApiKey ? (
+            <div class="prov-key-foot">
+              {own.updatedAt !== null ? <span>Updated {formatTs(own.updatedAt)}</span> : <span />}
+              <label>
+                <input class="check" type="checkbox" name={`${provider}_clearApiKey`} value="on" />
+                Use the global key
+              </label>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </li>
+  );
+}
+
 async function renderAppConfig(
   c: Context<AppEnv>,
   app: AppRow,
   opts: { flash?: Flash },
 ): Promise<Response> {
   const db = c.env.db;
-  const [providerRows, profiles, templates, usedToday] = await Promise.all([
+  const [providerRows, credentialRows, profiles, templates, usedToday] = await Promise.all([
     getAppProviderRows(db, app.id),
+    getAppCredentialRows(db, app.id),
     listMaskingProfiles(db, app.id),
     listTemplates(db, app.id),
     getAppUsage(db, app.id, usageDay()),
@@ -198,6 +288,7 @@ async function renderAppConfig(
         <a href="#access">Access</a>
         <a href="#quota">Daily quota</a>
         <a href="#providers">Provider plan</a>
+        <a href="#credentials">Credentials</a>
         <a href="#masking">Masking profiles</a>
         <a href="#templates">Templates</a>
       </nav>
@@ -294,6 +385,26 @@ async function renderAppConfig(
       </Panel>
       <ProviderOrderScript />
 
+      <Panel id="credentials" title="Provider credentials" flush>
+        <form method="post" action={adminPath(`/apps/${app.id}/credentials`)}>
+          <ol class="prov-list">
+            {credentialRows.map((row) => (
+              <CredentialRow row={row} />
+            ))}
+          </ol>
+          <div class="panel-foot">
+            <p class="hint" style="margin:0 0 12px">
+              Overrides the global credentials (Admin → Providers) for every send of this app, field by field:
+              leave a field blank to use the global value. A masking profile named by a request overrides
+              these in turn.
+            </p>
+            <button type="submit" class="btn btn-primary">
+              Save credentials
+            </button>
+          </div>
+        </form>
+      </Panel>
+
       <Panel id="masking" title="Masking profiles" flush>
         {profiles.length === 0 ? (
           <Empty title="No masking profiles." hint="Add one below when a customer buys SMS masking." />
@@ -356,7 +467,7 @@ async function renderAppConfig(
             </div>
             <div class="form-row">
               <div class="field">
-                <label for="mp-sender-id">Sender ID (BulkSMSBD)</label>
+                <label for="mp-sender-id">Sender ID (BulkSMSBD, WhiteInfoBD)</label>
                 <input class="input mono" type="text" id="mp-sender-id" name="senderId" />
               </div>
               <div class="field">
@@ -554,6 +665,45 @@ export async function appProvidersPost(c: Context<AppEnv>): Promise<Response> {
   await upsertAppProviders(db, inputs);
 
   return redirectFlash(c, appPath(id, "config"), "Provider plan saved.");
+}
+
+export async function appCredentialsPost(c: Context<AppEnv>): Promise<Response> {
+  const id = parseId(c.req.param("id"));
+  if (id === null) return notFoundOrRedirect(c);
+  const db = c.env.db;
+  const app = await getAppById(db, id);
+  if (!app) return notFoundOrRedirect(c);
+
+  const body = await c.req.parseBody();
+  const inputs: AppCredentialsInput[] = [];
+  // Validate every provider before writing any, so one bad key never leaves
+  // the others half-saved.
+  for (const provider of PROVIDER_NAMES) {
+    const senderId = formStr(body[`${provider}_senderId`]);
+    const username = formStr(body[`${provider}_username`]);
+    const senderName = formStr(body[`${provider}_senderName`]);
+    const apiKey = formStr(body[`${provider}_apiKey`]);
+    const clearApiKey = formChecked(body[`${provider}_clearApiKey`]);
+
+    const credentialError = providerCredentialError({ apiKey, senderId, senderName, username });
+    if (credentialError) {
+      return redirectFlash(c, appPath(id, "config"), `${PROVIDER_LABELS[provider]}: ${credentialError}`, "error");
+    }
+
+    inputs.push({
+      appId: id,
+      provider,
+      // A blank field clears the override, falling back to the global value.
+      senderId: usesSenderId(provider) ? senderId || null : null,
+      username: provider === "mimsms" ? username || null : null,
+      senderName: provider === "mimsms" ? senderName || null : null,
+      apiKeyEnc: clearApiKey ? null : apiKey ? await encryptSecret(c.env.config.encryptionKey, apiKey) : undefined,
+    });
+  }
+
+  // Dispatch reads credentials on every send, so the next one uses these.
+  await upsertAppCredentials(db, inputs);
+  return redirectFlash(c, appPath(id, "config"), "Provider credentials saved.");
 }
 
 export async function appMaskingCreatePost(c: Context<AppEnv>): Promise<Response> {

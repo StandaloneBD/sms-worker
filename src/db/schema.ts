@@ -64,6 +64,24 @@ export const appProviders = sqliteTable(
   (t) => [primaryKey({ columns: [t.appId, t.provider] })],
 );
 
+/** App Credentials: an App's own override of the global provider_settings
+ *  credentials, field by field (null = use the global value). Applies to
+ *  every Send and Job of the App; a Masking Profile overrides it in turn. */
+export const appProviderCredentials = sqliteTable(
+  "app_provider_credentials",
+  {
+    appId: int("app_id").notNull(),
+    provider: text("provider", { enum: PROVIDER_NAMES }).notNull(),
+    senderId: text("sender_id"),
+    senderName: text("sender_name"),
+    username: text("username"),
+    /** AES-GCM ciphertext, same format as provider_settings.api_key_enc. */
+    apiKeyEnc: text("api_key_enc"),
+    updatedAt: int("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.appId, t.provider] })],
+);
+
 export const maskingProfiles = sqliteTable(
   "masking_profiles",
   {

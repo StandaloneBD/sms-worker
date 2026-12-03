@@ -13,6 +13,7 @@ import { nowSeconds as now } from "../shared/log";
 import type { JobStatus, ProviderName } from "../shared/types";
 import {
   admins,
+  appProviderCredentials,
   appProviders,
   appUsage,
   apps,
@@ -232,6 +233,72 @@ export async function upsertAppProviders(
           target: [appProviders.appId, appProviders.provider],
           set: { enabled: input.enabled, priority: input.priority },
         })
+        .run();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* App Credentials                                                     */
+/* ------------------------------------------------------------------ */
+
+export async function listAppCredentials(db: Db, appId: number) {
+  return db
+    .select()
+    .from(appProviderCredentials)
+    .where(eq(appProviderCredentials.appId, appId))
+    .orderBy(asc(appProviderCredentials.provider));
+}
+
+export interface AppCredentialsInput {
+  appId: number;
+  provider: ProviderName;
+  /** For each field: undefined = keep existing value, null = clear (inherit
+   *  the global value), string = set. */
+  senderId?: string | null;
+  username?: string | null;
+  senderName?: string | null;
+  apiKeyEnc?: string | null;
+}
+
+/** Saves an App's credential overrides in one transaction. A row left with
+ *  no field set is deleted: the App then follows the global credentials. */
+export async function upsertAppCredentials(db: Db, inputs: AppCredentialsInput[]): Promise<void> {
+  const ts = now();
+  db.transaction((tx) => {
+    for (const input of inputs) {
+      tx.insert(appProviderCredentials)
+        .values({
+          appId: input.appId,
+          provider: input.provider,
+          senderId: input.senderId ?? null,
+          username: input.username ?? null,
+          senderName: input.senderName ?? null,
+          apiKeyEnc: input.apiKeyEnc ?? null,
+          updatedAt: ts,
+        })
+        .onConflictDoUpdate({
+          target: [appProviderCredentials.appId, appProviderCredentials.provider],
+          set: {
+            updatedAt: ts,
+            ...(input.senderId !== undefined ? { senderId: input.senderId } : {}),
+            ...(input.username !== undefined ? { username: input.username } : {}),
+            ...(input.senderName !== undefined ? { senderName: input.senderName } : {}),
+            ...(input.apiKeyEnc !== undefined ? { apiKeyEnc: input.apiKeyEnc } : {}),
+          },
+        })
+        .run();
+      tx.delete(appProviderCredentials)
+        .where(
+          and(
+            eq(appProviderCredentials.appId, input.appId),
+            eq(appProviderCredentials.provider, input.provider),
+            isNull(appProviderCredentials.senderId),
+            isNull(appProviderCredentials.username),
+            isNull(appProviderCredentials.senderName),
+            isNull(appProviderCredentials.apiKeyEnc),
+          ),
+        )
         .run();
     }
   });

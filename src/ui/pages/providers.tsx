@@ -19,11 +19,9 @@ import {
   ProviderSlot,
   ProviderTitle,
   rankCounter,
+  usesSenderId,
 } from "../provider-order";
 import { formChecked, formStr, formatTs, parseIntOr, providerCredentialError } from "../util";
-
-/** Providers whose sender identity is a sender id (MimSms uses username + sender name). */
-const usesSenderId = (provider: ProviderName): boolean => provider === "bulksmsbd" || provider === "whiteinfobd";
 
 export async function providersGet(c: Context<AppEnv>): Promise<Response> {
   const db = c.env.db;

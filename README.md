@@ -105,6 +105,17 @@ dispatches through it, whatever its own provider plan says. A provider added
 in a new release (WhiteInfoBD) starts disabled until it is saved enabled
 there.
 
+An app can override those credentials with its own (Admin → Apps → app →
+Configuration → Provider credentials), field by field — e.g. a production
+and a development app on different provider accounts. Blank fields use the
+global value; a masking profile named by a request overrides both (ADR 0009).
+
+To check a provider, open the app's **Test send** tab: it sends one SMS with
+that app's credentials, through its provider plan or one chosen provider
+(even one switched off), and shows the outcome and any configuration
+warnings. Test sends are recorded in the app's history but not charged to
+its daily quota.
+
 ## Deploy on the VPS
 
 1. **Image.** CI (`.github/workflows/ci.yml`) typechecks and tests every
@@ -273,6 +284,6 @@ without it; `/sms/send` can proceed without idempotency.
 - Chunk size (250) and chunk concurrency (5) bound how hard one Job hits the
   providers — see `src/shared/constants.ts` before raising.
 - Every admin or API change (key rotation, activate/deactivate, quota,
-  provider credentials and plans, masking profiles, templates)
+  provider credentials and plans, app credentials, masking profiles, templates)
   applies to the very next request: nothing is cached.
 - Changing an admin password signs out that admin's other sessions.

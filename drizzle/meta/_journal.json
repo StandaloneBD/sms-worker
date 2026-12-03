@@ -57,6 +57,13 @@
       "when": 1796238674236,
       "tag": "0007_drop_ip_allowlist",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796257453557,
+      "tag": "0008_app_provider_credentials",
+      "breakpoints": true
     }
   ]
 }

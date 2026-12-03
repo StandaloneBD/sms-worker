@@ -19,6 +19,7 @@ import { readFlash } from "./flash";
 import {
   appActivePost,
   appConfigGet,
+  appCredentialsPost,
   appMaskingCreatePost,
   appMaskingDeletePost,
   appProvidersPost,
@@ -37,6 +38,7 @@ import { messagesGet } from "./pages/messages";
 import { providersGet, providersPost } from "./pages/providers";
 import { settingsGet, settingsPost } from "./pages/settings";
 import { templateEditGet, templateEditPost } from "./pages/templates";
+import { testSendGet, testSendPost } from "./pages/test-send";
 import { authMiddleware, csrfMiddleware } from "./session";
 
 export const adminRoutes = new Hono<AppEnv>({ strict: false });
@@ -90,10 +92,13 @@ adminRoutes.get("/apps/:id/jobs", jobsListGet);
 adminRoutes.get("/apps/:id/jobs/:jobId", jobDetailGet);
 adminRoutes.get("/apps/:id/messages", messagesGet);
 adminRoutes.get("/apps/:id/config", appConfigGet);
+adminRoutes.get("/apps/:id/test", testSendGet);
+adminRoutes.post("/apps/:id/test", testSendPost);
 adminRoutes.post("/apps/:id/active", appActivePost);
 adminRoutes.post("/apps/:id/rotate-key", appRotateKeyPost);
 adminRoutes.post("/apps/:id/providers", appProvidersPost);
 adminRoutes.post("/apps/:id/quota", appQuotaPost);
+adminRoutes.post("/apps/:id/credentials", appCredentialsPost);
 adminRoutes.post("/apps/:id/masking-profiles", appMaskingCreatePost);
 adminRoutes.post("/apps/:id/masking-profiles/:profileId/delete", appMaskingDeletePost);
 adminRoutes.post("/apps/:id/templates", appTemplateCreatePost);
