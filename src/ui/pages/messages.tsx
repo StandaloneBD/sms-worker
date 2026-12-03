@@ -3,7 +3,7 @@
 import type { Context } from "hono";
 import { getAppById, listRecentMessages } from "../../db/queries";
 import type { AppEnv } from "../../shared/types";
-import { AppHeader, Empty, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef } from "../components";
+import { AppHeader, Empty, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef, TestBadge } from "../components";
 import { readFlash } from "../flash";
 import { Layout } from "../layout";
 import { appPath } from "../paths";
@@ -68,7 +68,10 @@ export async function messagesGet(c: Context<AppEnv>): Promise<Response> {
                 return (
                   <tbody class="msg">
                     <tr class="msg-summary">
-                      <td class="mono">{msg.recipient}</td>
+                      <td>
+                        <span class="mono">{msg.recipient}</span>
+                        <TestBadge origin={msg.jobOrigin} />
+                      </td>
                       <td>
                         <TemplateRef appId={msg.appId} id={msg.templateId} name={msg.templateName} />
                       </td>

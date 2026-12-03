@@ -140,8 +140,8 @@ async function renderTestSend(
             </textarea>
           </div>
           <p class="hint">
-            Sends a real SMS with this app's credentials and records it in its history. Not counted toward the
-            daily quota. A single provider is tried even if it is switched off.
+            Sends a real SMS with this app's credentials and records it in its history, marked as a test. Not
+            counted toward the daily quota or the volume charts, and not visible through the app's API. A single provider is tried even if it is switched off.
           </p>
           <div class="form-actions" style="margin-top:16px">
             <button type="submit" class="btn btn-primary">
@@ -245,6 +245,8 @@ export async function testSendPost(c: Context<AppEnv>): Promise<Response> {
 
 /** Records a test send like a Send (src/api/sms.ts): one jobs row and its
  *  message, in one transaction. Synchronous: the page links to the job. */
+/** Recorded like a Send (src/api/sms.ts), but marked as a test send
+ *  (`origin: "test"`): hidden from the App's API and the charts. */
 function recordTestSend(db: Db, appId: number, form: TestForm, result: DispatchResultItem): string {
   const jobId = crypto.randomUUID();
   const ts = Math.floor(Date.now() / 1000);
@@ -254,6 +256,7 @@ function recordTestSend(db: Db, appId: number, form: TestForm, result: DispatchR
         id: jobId,
         appId,
         kind: "sync",
+        origin: "test",
         status: result.accepted ? "completed" : "completed_with_errors",
         body: form.message,
         templateId: null,

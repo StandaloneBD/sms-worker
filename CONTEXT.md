@@ -36,8 +36,10 @@ service's name; it no longer runs on Cloudflare Workers.)
   → App Credentials → global Provider credentials.
 - **Test Send** — A single SMS an Admin sends as an App from the admin UI,
   through the App's Priority order or one chosen Provider (even a disabled
-  one), to check its credentials. Recorded in the App's history like a Send;
-  not charged to its Daily Quota.
+  one), to check its credentials. Recorded in the App's history like a Send,
+  as a Job with origin `test`, shown with a "Test" badge in the admin UI; not
+  charged to its Daily Quota, not counted in the volume charts or delivery
+  stats, and not visible to the App through the API.
 - **Send** — A synchronous dispatch request: one message (or per-recipient
   messages), processed inline in the HTTP request, immediate result.
 - **Job** — An asynchronous bulk dispatch. Accepted with `202 + jobId` and
@@ -58,7 +60,10 @@ service's name; it no longer runs on Cloudflare Workers.)
 - **Dispatch** — The provider-failover loop: try each enabled Provider in
   Priority order until a recipient is accepted. At-least-once by design: an
   ambiguous transport failure falls through to the next Provider. Providers
-  that keep failing at the transport level are tried last for a minute.
+  that keep failing at the transport level are tried last for a minute —
+  tracked per provider account (Provider plus a fingerprint of the API key),
+  so one App's failing App Credentials don't demote the Provider for other
+  Apps.
 - **Failure kind** — Why a Provider attempt didn't accept a recipient:
   `transport` (no definitive answer — the SMS may or may not have gone out),
   `provider` (refused for a reason on the Provider's side: account, balance,
