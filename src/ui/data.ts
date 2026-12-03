@@ -6,7 +6,7 @@
 
 import { and, asc, desc, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/queries";
-import { getGlobalProviders } from "../db/queries";
+import { getGlobalProviders, listAppCredentials } from "../db/queries";
 import { admins, appProviders, jobs, messages } from "../db/schema";
 import { PROVIDER_NAMES } from "../shared/types";
 import type { ProviderName } from "../shared/types";
@@ -290,6 +290,39 @@ export async function getGlobalProviderRows(db: Db): Promise<GlobalProviderRow[]
       senderName: null,
       hasApiKey: false,
       updatedAt: null,
+    };
+  });
+}
+
+/** One provider's credential fields for the App's Credentials panel: the
+ *  App's own overrides beside the global values they fall back to. Only key
+ *  presence reaches the view, never ciphertext. */
+export interface AppCredentialRow {
+  provider: ProviderName;
+  own: { senderId: string | null; username: string | null; senderName: string | null; hasApiKey: boolean; updatedAt: number | null };
+  global: { senderId: string | null; username: string | null; senderName: string | null; hasApiKey: boolean };
+}
+
+export async function getAppCredentialRows(db: Db, appId: number): Promise<AppCredentialRow[]> {
+  const [own, globals] = await Promise.all([listAppCredentials(db, appId), getGlobalProviderRows(db)]);
+  const ownMap = new Map(own.map((row) => [row.provider, row]));
+  return globals.map((global) => {
+    const row = ownMap.get(global.provider);
+    return {
+      provider: global.provider,
+      own: {
+        senderId: row?.senderId ?? null,
+        username: row?.username ?? null,
+        senderName: row?.senderName ?? null,
+        hasApiKey: (row?.apiKeyEnc ?? null) !== null,
+        updatedAt: row?.updatedAt ?? null,
+      },
+      global: {
+        senderId: global.senderId,
+        username: global.username,
+        senderName: global.senderName,
+        hasApiKey: global.hasApiKey,
+      },
     };
   });
 }

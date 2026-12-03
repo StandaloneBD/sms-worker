@@ -36,6 +36,7 @@ const TABLES = [
   "jobs",
   "templates",
   "app_providers",
+  "app_provider_credentials",
   "masking_profiles",
   "provider_settings",
   "apps",

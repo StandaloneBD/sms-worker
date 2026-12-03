@@ -17,6 +17,9 @@ export const PROVIDER_LABELS: Record<ProviderName, string> = {
   whiteinfobd: "WhiteInfoBD",
 };
 
+/** Providers whose sender identity is a sender id (MimSms uses username + sender name). */
+export const usesSenderId = (provider: ProviderName): boolean => provider === "bulksmsbd" || provider === "whiteinfobd";
+
 // Also in public/admin/provider-order.js, which relabels rows after a drag.
 const ORDINALS = ["first", "second", "third", "fourth", "fifth"];
 

@@ -15,7 +15,7 @@ export function adminPath(path: string): string {
 }
 
 /** The sections every App page sits under. */
-export type AppTab = "overview" | "jobs" | "messages" | "config";
+export type AppTab = "overview" | "jobs" | "messages" | "config" | "test";
 
 /** An App's section: /admin/apps/:id for its overview, /admin/apps/:id/<tab> otherwise. */
 export function appPath(appId: number, tab: AppTab = "overview"): string {
