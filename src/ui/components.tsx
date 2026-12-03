@@ -90,6 +90,15 @@ export function Status({ value }: { value: AnyStatus }) {
   );
 }
 
+/** Marks a Job (or its Message) recorded by an Admin's Test Send. */
+export function TestBadge({ origin }: { origin: string | null }) {
+  return origin === "test" ? (
+    <span class="badge badge-inline" title="Test send from the admin UI; hidden from the app's API and the charts">
+      Test
+    </span>
+  ) : null;
+}
+
 /* ------------------------------------------------------------------ */
 /* Chunk progress                                                      */
 /* ------------------------------------------------------------------ */

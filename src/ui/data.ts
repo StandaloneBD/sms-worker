@@ -4,7 +4,7 @@
  * handle every other query helper takes — src/db itself is untouched.
  */
 
-import { and, asc, desc, eq, gte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/queries";
 import { getGlobalProviders, listAppCredentials } from "../db/queries";
 import { admins, appProviders, jobs, messages } from "../db/schema";
@@ -107,7 +107,8 @@ export async function dailyVolume(db: Db, opts: { appId?: number; days?: number 
 
   // Integer columns, so SQLite divides integrally: the UTC day number.
   const day = sql<number>`${jobs.createdAt} / 86400`;
-  const since = gte(jobs.createdAt, first * DAY_SECONDS);
+  // Test Sends are an Admin checking credentials, not the App's traffic.
+  const since = and(gte(jobs.createdAt, first * DAY_SECONDS), isNull(jobs.origin));
   const rows = await db
     .select({
       appId: jobs.appId,
@@ -157,7 +158,8 @@ export interface DeliveryStats {
  */
 export async function deliveryStats(db: Db, appId?: number): Promise<DeliveryStats> {
   const since = Math.floor(Date.now() / 1000) - DAY_SECONDS;
-  const recent = gte(jobs.createdAt, since);
+  // Test Sends left out, as in dailyVolume.
+  const recent = and(gte(jobs.createdAt, since), isNull(jobs.origin));
   // Literal, not bound: SQLite only uses a partial index whose predicate the
   // query states outright.
   const unfinished = sql`${jobs.status} IN ('queued', 'running')`;
