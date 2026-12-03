@@ -63,6 +63,11 @@ export interface ISmsProvider {
 /** A provider plus the credentials to use for this dispatch, in priority order. */
 export interface DispatchPlanEntry {
   provider: ISmsProvider;
+  /** Circuit-breaker key (health.ts): the provider name plus a short,
+   *  non-reversible fingerprint of the account's API key, so one App's
+   *  failing account does not demote the provider for every App. Absent
+   *  (FakeSms), the provider name is the key. */
+  healthKey?: string;
 }
 
 export interface DispatchResultItem extends SmsSendOutcome {

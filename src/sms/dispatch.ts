@@ -8,7 +8,7 @@ import type {
 } from "../shared/types";
 import { MAX_REASON_LENGTH } from "../shared/constants";
 import { detailOf } from "./errors";
-import { orderByHealth, recordReachable, recordTransportFailure } from "./health";
+import { healthKeyOf, orderByHealth, recordReachable, recordTransportFailure } from "./health";
 
 /**
  * Ported from acadion's SmsService.ts (the provider-failover composite),
@@ -25,6 +25,8 @@ import { orderByHealth, recordReachable, recordTransportFailure } from "./health
  * the whole send.
  *
  * Providers whose circuit breaker is open (see health.ts) are tried last.
+ * The breaker is per provider account (`healthKey`), not per provider, so
+ * one App's failing credentials do not demote the provider for other Apps.
  *
  * Never throws for provider failures: returns an aggregated soft failure per
  * unresolved recipient so callers decide how loud to be, flagged `retryable`
@@ -53,6 +55,7 @@ export async function dispatch(
   for (const entry of orderByHealth(entries)) {
     if (pending.length === 0) break;
     const name = entry.provider.name;
+    const healthKey = healthKeyOf(entry);
 
     let results: SmsSendOutcome[];
     try {
@@ -66,7 +69,7 @@ export async function dispatch(
         reasons[index]?.push(reason.slice(0, MAX_REASON_LENGTH));
         retryable[index] = true;
       }
-      recordTransportFailure(name);
+      recordTransportFailure(healthKey);
       continue;
     }
 
@@ -93,8 +96,8 @@ export async function dispatch(
       if (outcome.failure !== "recipient") retryable[index] = true;
       stillPending.push(index);
     }
-    if (answered) recordReachable(name);
-    else recordTransportFailure(name);
+    if (answered) recordReachable(healthKey);
+    else recordTransportFailure(healthKey);
     pending = stillPending;
   }
 

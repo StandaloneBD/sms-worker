@@ -36,7 +36,19 @@ Provider's credentials work short of calling the API with an App's key.
 ## Consequences
 
 - Rotating `ENCRYPTION_KEY` now also breaks App Credentials keys.
-- A test send of a single Provider records transport failures in its
-  health state like any dispatch.
 - Reloading the test-send result page resubmits the form (the browser asks
   first) and sends again.
+
+## Amendment (2026-12-03): circuit breaker per provider account
+
+The transport circuit breaker (`src/sms/health.ts`) was keyed by provider
+name, so one App's account failing at the transport level (429s, an IP
+allowlist dropping connections) demoted that Provider for every App for a
+minute. Each plan entry built by `buildDispatchPlan` now carries a
+`healthKey` — the provider name plus the first 8 hex of the API key's
+SHA-256 — and the breaker is keyed by it. Apps sharing the global key still
+share a breaker; an App on its own key has its own. A test send of a single
+Provider records transport failures against the account it used, like any
+dispatch. FakeSms has no key and uses the provider name as before. The key
+itself is never logged or stored; the fingerprint appears in the
+`provider_circuit_open` log line.
