@@ -380,7 +380,9 @@ smsRoutes.get("/sms/jobs/:id", async (c) => {
   const db = c.env.db;
   const job = await getJobForApp(db, c.var.app.id, c.req.param("id"));
   if (!job) return fail(404, "job not found");
-  return c.json(job, 200);
+  // Always null here (Test Sends are not found), so not part of the API.
+  const { origin: _origin, ...body } = job;
+  return c.json(body, 200);
 });
 
 smsRoutes.get("/sms/jobs/:id/messages", async (c) => {

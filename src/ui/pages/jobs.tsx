@@ -5,7 +5,7 @@ import type { Context } from "hono";
 import type { Child } from "hono/jsx";
 import { getAppById, getJob, getJobForApp, getTemplate, listJobs, listMessagesByJob } from "../../db/queries";
 import type { AppEnv } from "../../shared/types";
-import { AppHeader, ChunkProgress, Empty, Kv, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef } from "../components";
+import { AppHeader, ChunkProgress, Empty, Kv, MessageDetailRow, MessageExpandCell, NotFoundPage, Pagination, Panel, Status, TemplateRef, TestBadge } from "../components";
 import { readFlash } from "../flash";
 import { Layout } from "../layout";
 import { appPath, jobPath } from "../paths";
@@ -30,7 +30,7 @@ export async function jobsListGet(c: Context<AppEnv>): Promise<Response> {
       <Panel flush>
         {jobs.length === 0 ? (
           <Empty
-            title={offset > 0 ? "No older jobs." : "No jobs yet. Every send and bulk job this app makes is listed here."}
+            title={offset > 0 ? "No older jobs." : "No jobs yet. Every send and bulk job this app makes, and every test send, is listed here."}
             hint="POST /v1/sms/send or /v1/sms/jobs"
           />
         ) : (
@@ -56,7 +56,10 @@ export async function jobsListGet(c: Context<AppEnv>): Promise<Response> {
                         {shortId(job.id)}…
                       </a>
                     </td>
-                    <td>{job.kind}</td>
+                    <td>
+                      {job.kind}
+                      <TestBadge origin={job.origin} />
+                    </td>
                     <td>
                       <Status value={job.status} />
                     </td>
@@ -83,7 +86,7 @@ export async function jobDetailGet(c: Context<AppEnv>): Promise<Response> {
   const id = parseId(c.req.param("id"));
   const jobId = c.req.param("jobId");
   const db = c.env.db;
-  const [app, job] = id === null || !jobId ? [] : await Promise.all([getAppById(db, id), getJobForApp(db, id, jobId)]);
+  const [app, job] = id === null || !jobId ? [] : await Promise.all([getAppById(db, id), getJobForApp(db, id, jobId, { includeTests: true })]);
   if (!app) return c.html(<NotFoundPage flash={readFlash(c)} what="App" />, 404);
   if (!job) return c.html(<NotFoundPage flash={readFlash(c)} what="Job" />, 404);
 
@@ -99,7 +102,15 @@ export async function jobDetailGet(c: Context<AppEnv>): Promise<Response> {
 
   const kvItems: { label: string; value: Child }[] = [
     { label: "Job ID", value: <span class="mono">{job.id}</span> },
-    { label: "Kind", value: job.kind },
+    {
+      label: "Kind",
+      value: (
+        <>
+          {job.kind}
+          <TestBadge origin={job.origin} />
+        </>
+      ),
+    },
     { label: "Status", value: <Status value={job.status} /> },
     { label: "Progress", value: <ChunkProgress done={job.chunksDone} total={job.chunkCount} /> },
     {
